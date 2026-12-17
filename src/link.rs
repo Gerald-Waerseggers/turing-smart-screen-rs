@@ -21,7 +21,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// What to do with the backlight when the link stops.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ExitAction {
     /// Leave the last frame lit.
     Keep,
@@ -195,6 +196,16 @@ struct State {
     quit: bool,
     sending: bool,
     stats: LinkStats,
+    control: Control,
+}
+
+/// Setting changes for a running link, applied before its next update.
+#[derive(Default)]
+struct Control {
+    brightness: Option<u8>,
+    orientation: Option<Orientation>,
+    on_exit: Option<ExitAction>,
+    replug: Option<bool>,
 }
 
 struct Shared {
@@ -210,7 +221,13 @@ pub struct Link {
 impl Link {
     pub fn start(cfg: LinkConfig) -> Self {
         let shared = Arc::new(Shared {
-            state: Mutex::new(State { pending: None, quit: false, sending: false, stats: LinkStats::default() }),
+            state: Mutex::new(State {
+                pending: None,
+                quit: false,
+                sending: false,
+                stats: LinkStats::default(),
+                control: Control::default(),
+            }),
             wake: Condvar::new(),
         });
         let worker_shared = Arc::clone(&shared);
@@ -230,6 +247,31 @@ impl Link {
 
     pub fn stats(&self) -> LinkStats {
         self.shared.state.lock().unwrap().stats.clone()
+    }
+
+    /// Sets the backlight with the next update, and on every later connection.
+    pub fn set_brightness(&self, percent: u8) {
+        self.control(|c| c.brightness = Some(percent.min(100)));
+    }
+
+    /// Turns the picture with the next update (redrawing all of it), and on later connections.
+    pub fn set_orientation(&self, orientation: Orientation) {
+        self.control(|c| c.orientation = Some(orientation));
+    }
+
+    /// Changes what happens to the backlight when the link stops.
+    pub fn set_on_exit(&self, action: ExitAction) {
+        self.control(|c| c.on_exit = Some(action));
+    }
+
+    /// Turns software replugs after lock-ups on or off.
+    pub fn set_replug(&self, on: bool) {
+        self.control(|c| c.replug = Some(on));
+    }
+
+    fn control(&self, change: impl FnOnce(&mut Control)) {
+        change(&mut self.shared.state.lock().unwrap().control);
+        self.shared.wake.notify_one();
     }
 
     /// True when nothing is pending or being written.
@@ -335,6 +377,8 @@ fn save_history(history: &std::collections::VecDeque<WriteRecord>, error: &str) 
 }
 
 fn worker(shared: &Shared, cfg: &LinkConfig) {
+    // Live setting changes (see `Control`) update this copy.
+    let mut cfg = cfg.clone();
     let mut screen: Option<Screen> = None;
     // What the panel shows right now; `None` means unknown, so the next update is full.
     let mut shown: Option<Frame> = None;
@@ -352,6 +396,8 @@ fn worker(shared: &Shared, cfg: &LinkConfig) {
     let mut next_presence_check = Instant::now();
     let epoch = Instant::now();
     let mut history = std::collections::VecDeque::with_capacity(HISTORY);
+    // Setting changes still to send to the connected panel (a new connection sets them up).
+    let (mut send_brightness, mut send_orientation) = (false, false);
 
     loop {
         let frame = {
@@ -392,8 +438,25 @@ fn worker(shared: &Shared, cfg: &LinkConfig) {
         };
         let Some(frame) = frame else { break };
 
+        let control = std::mem::take(&mut shared.state.lock().unwrap().control);
+        if let Some(on) = control.replug {
+            cfg.replug = on;
+            recovery.enabled = on;
+        }
+        if let Some(action) = control.on_exit {
+            cfg.on_exit = action;
+        }
+        if let Some(b) = control.brightness.filter(|&b| b != cfg.brightness) {
+            cfg.brightness = b;
+            send_brightness = true;
+        }
+        if let Some(o) = control.orientation.filter(|&o| o != cfg.orientation) {
+            cfg.orientation = o;
+            send_orientation = true;
+        }
+
         if screen.is_none() {
-            match connect(cfg, first && cfg.hello) {
+            match connect(&cfg, first && cfg.hello) {
                 Ok(s) => {
                     locked = false;
                     let mut st = shared.state.lock().unwrap();
@@ -404,6 +467,7 @@ fn worker(shared: &Shared, cfg: &LinkConfig) {
                     screen = Some(s);
                     shown = None;
                     first = false;
+                    (send_brightness, send_orientation) = (false, false);
                 }
                 Err(e) => {
                     let mut st = shared.state.lock().unwrap();
@@ -426,6 +490,10 @@ fn worker(shared: &Shared, cfg: &LinkConfig) {
             }
         }
         let Some(s) = screen.as_mut() else { continue };
+        if send_orientation {
+            // The panel addresses its memory the other way round: redraw all of it.
+            shown = None;
+        }
 
         let rects = match &shown {
             Some(prev) if prev.width == frame.width && prev.height == frame.height => {
@@ -433,7 +501,7 @@ fn worker(shared: &Shared, cfg: &LinkConfig) {
             }
             _ => vec![frame.full_rect()],
         };
-        if rects.is_empty() {
+        if rects.is_empty() && !send_brightness {
             shared.state.lock().unwrap().sending = false;
             continue;
         }
@@ -441,14 +509,30 @@ fn worker(shared: &Shared, cfg: &LinkConfig) {
         let started = Instant::now();
         next_at = started + min_interval;
         let total = shared.state.lock().unwrap().stats.writes;
-        let (result, bytes, writes) = transmit(s, &frame, &rects, &mut history, epoch, total);
+        let before = s.writes();
+        let mut result = Ok(());
+        if send_brightness {
+            result = s.set_brightness(cfg.brightness);
+        }
+        if result.is_ok() && send_orientation {
+            result = s.set_orientation(cfg.orientation);
+        }
+        let (result, bytes, writes) = match result {
+            Ok(()) => {
+                (send_brightness, send_orientation) = (false, false);
+                let commands = s.writes() - before;
+                let (result, bytes, writes) = transmit(s, &frame, &rects, &mut history, epoch, total + commands);
+                (result, bytes, writes + commands)
+            }
+            Err(e) => (Err(e), 0, s.writes() - before),
+        };
         let elapsed = started.elapsed();
 
         let mut st = shared.state.lock().unwrap();
         st.sending = false;
         match result {
             Ok(()) => {
-                st.stats.updates += 1;
+                st.stats.updates += u64::from(!rects.is_empty());
                 st.stats.rects += rects.len() as u64;
                 st.stats.writes += writes;
                 st.stats.bytes += bytes;

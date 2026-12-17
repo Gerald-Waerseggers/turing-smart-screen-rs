@@ -9,18 +9,10 @@ use crate::canvas::{Align, Canvas, Fonts, Rgb};
 use crate::frame::Frame;
 use crate::sensors::Snapshot;
 use crate::sensors::win::LocalTime;
+use crate::theme::Theme;
 
 pub const WIDTH: u16 = 320;
 pub const HEIGHT: u16 = 480;
-
-const BG: Rgb = Rgb(0, 0, 0);
-const PANEL: Rgb = Rgb(17, 19, 23);
-const TRACK: Rgb = Rgb(44, 48, 56);
-const ORANGE: Rgb = Rgb(255, 122, 0);
-const AMBER: Rgb = Rgb(255, 180, 48);
-const TEXT: Rgb = Rgb(238, 240, 244);
-const DIM: Rgb = Rgb(134, 142, 154);
-const FAINT: Rgb = Rgb(84, 90, 100);
 
 /// Font faces from [`Fonts::system`].
 const UI: usize = 0;
@@ -79,12 +71,12 @@ impl Sweep {
         s
     }
 
-    fn draw(&self, cv: &mut Canvas, x: i32, y: i32, h: i32, color: Rgb) {
+    fn draw(&self, cv: &mut Canvas, th: &Theme, x: i32, y: i32, h: i32, color: Rgb) {
         let scale = self.scale();
-        let fill = BG.lerp(color, 0.28);
+        let fill = th.bg.lerp(color, 0.28);
         let n = self.cols.len();
         let height_of = |v: f32| ((v / scale) * (h - 2) as f32).round() as i32;
-        cv.fill_rect(x, y + h - 1, n as i32, 1, TRACK);
+        cv.fill_rect(x, y + h - 1, n as i32, 1, th.track);
         for i in 0..n {
             let Some(v) = self.cols[i] else { continue };
             let px = x + i as i32;
@@ -105,6 +97,7 @@ impl Sweep {
 
 pub struct Dashboard {
     fonts: Fonts,
+    theme: Theme,
     canvas: Canvas,
     cpu: Smooth,
     gpu: Smooth,
@@ -118,10 +111,11 @@ pub struct Dashboard {
 }
 
 impl Dashboard {
-    pub fn new(fonts: Fonts) -> Self {
+    pub fn new(fonts: Fonts, theme: Theme) -> Self {
         Self {
             fonts,
-            canvas: Canvas::new(WIDTH, HEIGHT, BG),
+            theme,
+            canvas: Canvas::new(WIDTH, HEIGHT, theme.bg),
             cpu: Smooth::default(),
             gpu: Smooth::default(),
             ram: Smooth::default(),
@@ -172,82 +166,92 @@ impl Dashboard {
         &self.canvas
     }
 
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    /// Draws the next frames in `theme`.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
     pub fn render(&mut self, t: &LocalTime) -> Frame {
-        let Self { fonts, canvas: cv, cpu, gpu, ram, disk, vram, threads, down, up, snap } = self;
-        cv.fill(BG);
+        let th = self.theme;
+        let Self { fonts, theme: _, canvas: cv, cpu, gpu, ram, disk, vram, threads, down, up, snap } = self;
+        cv.fill(th.bg);
 
         // Header: clock, date, uptime.
         let time = format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
-        fonts.draw(cv, UI, 42, 14.0, 42.0, &time, TEXT, Align::Left, true);
+        fonts.draw(cv, UI, 42, 14.0, 42.0, &time, th.text, Align::Left, true);
         let date = format!(
             "{} {:02} {}",
             DAYS[usize::from(t.day_of_week % 7)],
             t.day,
             MONTHS[usize::from(t.month.clamp(1, 12) - 1)]
         );
-        fonts.draw(cv, UI, 16, 306.0, 21.0, &date, DIM, Align::Right, false);
-        fonts.draw(cv, UI, 14, 306.0, 41.0, &uptime(snap.uptime_secs), FAINT, Align::Right, true);
+        fonts.draw(cv, UI, 16, 306.0, 21.0, &date, th.dim, Align::Right, false);
+        fonts.draw(cv, UI, 14, 306.0, 41.0, &uptime(snap.uptime_secs), th.faint, Align::Right, true);
 
         // CPU panel.
-        cv.rounded_rect(8.0, 52.0, 304.0, 178.0, 14.0, PANEL);
-        fonts.draw(cv, BOLD, 15, 22.0, 76.0, "CPU", ORANGE, Align::Left, false);
-        gauge(cv, 88.0, 154.0, 66.0, 12.0, cpu.value, ORANGE);
-        centered_value(fonts, cv, 88.0, 168.0, &format!("{:.0}", cpu.target), 44, "%", 18, TEXT);
+        cv.rounded_rect(8.0, 52.0, 304.0, 178.0, 14.0, th.panel);
+        fonts.draw(cv, BOLD, 15, 22.0, 76.0, "CPU", th.accent, Align::Left, false);
+        gauge(cv, &th, 88.0, 154.0, 66.0, 12.0, cpu.value, th.accent);
+        centered_value(fonts, cv, &th, 88.0, 168.0, &format!("{:.0}", cpu.target), 44, "%", 18, th.text);
         let clock = snap.cpu_mhz.map_or("--".into(), |m| format!("{:.2} GHz", m / 1000.0));
-        fonts.draw(cv, UI, 15, 88.0, 214.0, &clock, DIM, Align::Center, true);
+        fonts.draw(cv, UI, 15, 88.0, 214.0, &clock, th.dim, Align::Center, true);
 
         match snap.cpu_temp {
-            Some(c) => stat_row(fonts, cv, 170.0, 298.0, 84.0, "TEMP", &format!("{c:.0}\u{00B0}C")),
+            Some(c) => stat_row(fonts, cv, &th, 170.0, 298.0, 84.0, "TEMP", &format!("{c:.0}\u{00B0}C")),
             None => {
                 // No CPU temperature without a kernel driver: show the busiest thread instead.
                 let peak = threads.iter().map(|t| t.target).fold(0.0, f32::max);
-                stat_row(fonts, cv, 170.0, 298.0, 84.0, "PEAK", &format!("{peak:.0}%"));
+                stat_row(fonts, cv, &th, 170.0, 298.0, 84.0, "PEAK", &format!("{peak:.0}%"));
             }
         }
         let used_threads = threads.iter().filter(|s| s.target >= 50.0).count();
-        stat_row(fonts, cv, 170.0, 298.0, 108.0, "BUSY", &format!("{used_threads}/{}", threads.len()));
-        thread_bars(cv, 168, 122, 128, 92, threads);
+        stat_row(fonts, cv, &th, 170.0, 298.0, 108.0, "BUSY", &format!("{used_threads}/{}", threads.len()));
+        thread_bars(cv, &th, 168, 122, 128, 92, threads);
 
         // GPU panel.
-        cv.rounded_rect(8.0, 236.0, 304.0, 116.0, 14.0, PANEL);
-        let title_w = fonts.draw(cv, BOLD, 15, 22.0, 260.0, "GPU", AMBER, Align::Left, false);
+        cv.rounded_rect(8.0, 236.0, 304.0, 116.0, 14.0, th.panel);
+        let title_w = fonts.draw(cv, BOLD, 15, 22.0, 260.0, "GPU", th.accent2, Align::Left, false);
         if let Some(name) = &snap.gpu_name {
             let short = name.trim_start_matches("AMD ").trim_start_matches("Radeon ").trim_start_matches("NVIDIA ");
-            fonts.draw(cv, UI, 13, 22.0 + title_w + 8.0, 259.0, short, FAINT, Align::Left, false);
+            fonts.draw(cv, UI, 13, 22.0 + title_w + 8.0, 259.0, short, th.faint, Align::Left, false);
         }
-        gauge(cv, 72.0, 308.0, 42.0, 9.0, gpu.value, AMBER);
-        centered_value(fonts, cv, 72.0, 317.0, &format!("{:.0}", gpu.target), 26, "%", 13, TEXT);
+        gauge(cv, &th, 72.0, 308.0, 42.0, 9.0, gpu.value, th.accent2);
+        centered_value(fonts, cv, &th, 72.0, 317.0, &format!("{:.0}", gpu.target), 26, "%", 13, th.text);
         let gclock = snap.gpu_mhz.map_or("--".into(), |m| format!("{:.2} GHz", m / 1000.0));
-        fonts.draw(cv, UI, 12, 72.0, 346.0, &gclock, DIM, Align::Center, true);
-        stat_cell(fonts, cv, 128.0, 284.0, "TEMP", &snap.gpu_temp.map_or("--".into(), |c| format!("{c:.0}\u{00B0}C")));
-        stat_cell(fonts, cv, 216.0, 284.0, "POWER", &snap.gpu_power.map_or("--".into(), |w| format!("{w:.0} W")));
+        fonts.draw(cv, UI, 12, 72.0, 346.0, &gclock, th.dim, Align::Center, true);
+        stat_cell(fonts, cv, &th, 128.0, 284.0, "TEMP", &snap.gpu_temp.map_or("--".into(), |c| format!("{c:.0}\u{00B0}C")));
+        stat_cell(fonts, cv, &th, 216.0, 284.0, "POWER", &snap.gpu_power.map_or("--".into(), |w| format!("{w:.0} W")));
         let vram_text = match (snap.vram_used, snap.vram_total) {
             (Some(u), Some(t)) => format!("{:.1}/{:.0} GB", gib(u), gib(t)),
             (Some(u), None) => format!("{:.1} GB", gib(u)),
             _ => "--".into(),
         };
-        fonts.draw(cv, UI, 12, 128.0, 318.0, "VRAM", DIM, Align::Left, false);
-        fonts.draw(cv, UI, 14, 298.0, 318.0, &vram_text, TEXT, Align::Right, true);
-        bar(cv, 128, 326, 170, 7, vram.value, AMBER);
+        fonts.draw(cv, UI, 12, 128.0, 318.0, "VRAM", th.dim, Align::Left, false);
+        fonts.draw(cv, UI, 14, 298.0, 318.0, &vram_text, th.text, Align::Right, true);
+        bar(cv, &th, 128, 326, 170, 7, vram.value, th.accent2);
 
         // Memory and disk.
-        cv.rounded_rect(8.0, 358.0, 304.0, 48.0, 14.0, PANEL);
-        fonts.draw(cv, BOLD, 14, 22.0, 378.0, "RAM", ORANGE, Align::Left, false);
+        cv.rounded_rect(8.0, 358.0, 304.0, 48.0, 14.0, th.panel);
+        fonts.draw(cv, BOLD, 14, 22.0, 378.0, "RAM", th.accent, Align::Left, false);
         let ram_text = format!("{:.1}/{:.0} GB", gib(snap.ram_used), gib(snap.ram_total));
-        fonts.draw(cv, UI, 14, 186.0, 378.0, &ram_text, TEXT, Align::Right, true);
-        bar(cv, 22, 386, 164, 7, ram.value, ORANGE);
-        fonts.draw(cv, BOLD, 14, 202.0, 378.0, "SSD", AMBER, Align::Left, false);
-        fonts.draw(cv, UI, 14, 298.0, 378.0, &format!("{:.0}%", disk.target), TEXT, Align::Right, true);
-        bar(cv, 202, 386, 96, 7, disk.value, AMBER);
+        fonts.draw(cv, UI, 14, 186.0, 378.0, &ram_text, th.text, Align::Right, true);
+        bar(cv, &th, 22, 386, 164, 7, ram.value, th.accent);
+        fonts.draw(cv, BOLD, 14, 202.0, 378.0, "SSD", th.accent2, Align::Left, false);
+        fonts.draw(cv, UI, 14, 298.0, 378.0, &format!("{:.0}%", disk.target), th.text, Align::Right, true);
+        bar(cv, &th, 202, 386, 96, 7, disk.value, th.accent2);
 
         // Network.
-        cv.rounded_rect(8.0, 412.0, 304.0, 62.0, 14.0, PANEL);
-        fonts.draw(cv, UI, 12, 22.0, 430.0, "DOWN", DIM, Align::Left, false);
-        fonts.draw(cv, UI, 14, 154.0, 430.0, &rate(snap.net_down), TEXT, Align::Right, true);
-        down.draw(cv, 22, 436, 30, ORANGE);
-        fonts.draw(cv, UI, 12, 166.0, 430.0, "UP", DIM, Align::Left, false);
-        fonts.draw(cv, UI, 14, 298.0, 430.0, &rate(snap.net_up), TEXT, Align::Right, true);
-        up.draw(cv, 166, 436, 30, AMBER);
+        cv.rounded_rect(8.0, 412.0, 304.0, 62.0, 14.0, th.panel);
+        fonts.draw(cv, UI, 12, 22.0, 430.0, "DOWN", th.dim, Align::Left, false);
+        fonts.draw(cv, UI, 14, 154.0, 430.0, &rate(snap.net_down), th.text, Align::Right, true);
+        down.draw(cv, &th, 22, 436, 30, th.accent);
+        fonts.draw(cv, UI, 12, 166.0, 430.0, "UP", th.dim, Align::Left, false);
+        fonts.draw(cv, UI, 14, 298.0, 430.0, &rate(snap.net_up), th.text, Align::Right, true);
+        up.draw(cv, &th, 166, 436, 30, th.accent2);
 
         cv.to_frame()
     }
@@ -283,8 +287,9 @@ fn uptime(secs: u64) -> String {
 }
 
 /// 270-degree gauge opening at the bottom.
-fn gauge(cv: &mut Canvas, cx: f32, cy: f32, r: f32, thickness: f32, percent: f32, color: Rgb) {
-    cv.arc(cx, cy, r, thickness, 225.0, 270.0, TRACK, true);
+#[allow(clippy::too_many_arguments)]
+fn gauge(cv: &mut Canvas, th: &Theme, cx: f32, cy: f32, r: f32, thickness: f32, percent: f32, color: Rgb) {
+    cv.arc(cx, cy, r, thickness, 225.0, 270.0, th.track, true);
     let sweep = 270.0 * percent.clamp(0.0, 100.0) / 100.0;
     if sweep > 0.5 {
         cv.arc(cx, cy, r, thickness, 225.0, sweep, color, true);
@@ -293,28 +298,30 @@ fn gauge(cv: &mut Canvas, cx: f32, cy: f32, r: f32, thickness: f32, percent: f32
 
 /// Big number with a small unit, centred as a group.
 #[allow(clippy::too_many_arguments)]
-fn centered_value(fonts: &mut Fonts, cv: &mut Canvas, cx: f32, baseline: f32, number: &str, px: u16, unit: &str, unit_px: u16, color: Rgb) {
+fn centered_value(fonts: &mut Fonts, cv: &mut Canvas, th: &Theme, cx: f32, baseline: f32, number: &str, px: u16, unit: &str, unit_px: u16, color: Rgb) {
     let wn = fonts.width(BOLD, px, number, true);
     let wu = fonts.width(BOLD, unit_px, unit, false);
     let x = (cx - (wn + 2.0 + wu) / 2.0).round();
     fonts.draw(cv, BOLD, px, x, baseline, number, color, Align::Left, true);
-    fonts.draw(cv, BOLD, unit_px, x + wn + 2.0, baseline, unit, DIM, Align::Left, false);
+    fonts.draw(cv, BOLD, unit_px, x + wn + 2.0, baseline, unit, th.dim, Align::Left, false);
 }
 
 /// Label on the left, value right-aligned on the same baseline.
-fn stat_row(fonts: &mut Fonts, cv: &mut Canvas, x: f32, right: f32, baseline: f32, label: &str, value: &str) {
-    fonts.draw(cv, UI, 12, x, baseline, label, DIM, Align::Left, false);
-    fonts.draw(cv, BOLD, 17, right, baseline, value, TEXT, Align::Right, true);
+#[allow(clippy::too_many_arguments)]
+fn stat_row(fonts: &mut Fonts, cv: &mut Canvas, th: &Theme, x: f32, right: f32, baseline: f32, label: &str, value: &str) {
+    fonts.draw(cv, UI, 12, x, baseline, label, th.dim, Align::Left, false);
+    fonts.draw(cv, BOLD, 17, right, baseline, value, th.text, Align::Right, true);
 }
 
 /// Small label above a value.
-fn stat_cell(fonts: &mut Fonts, cv: &mut Canvas, x: f32, baseline: f32, label: &str, value: &str) {
-    fonts.draw(cv, UI, 12, x, baseline - 20.0, label, DIM, Align::Left, false);
-    fonts.draw(cv, BOLD, 19, x, baseline, value, TEXT, Align::Left, true);
+fn stat_cell(fonts: &mut Fonts, cv: &mut Canvas, th: &Theme, x: f32, baseline: f32, label: &str, value: &str) {
+    fonts.draw(cv, UI, 12, x, baseline - 20.0, label, th.dim, Align::Left, false);
+    fonts.draw(cv, BOLD, 19, x, baseline, value, th.text, Align::Left, true);
 }
 
-fn bar(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, percent: f32, color: Rgb) {
-    cv.rounded_rect(x as f32, y as f32, w as f32, h as f32, h as f32 / 2.0, TRACK);
+#[allow(clippy::too_many_arguments)]
+fn bar(cv: &mut Canvas, th: &Theme, x: i32, y: i32, w: i32, h: i32, percent: f32, color: Rgb) {
+    cv.rounded_rect(x as f32, y as f32, w as f32, h as f32, h as f32 / 2.0, th.track);
     let fw = (w as f32 * percent.clamp(0.0, 100.0) / 100.0).round();
     if fw >= 1.0 {
         cv.rounded_rect(x as f32, y as f32, fw.max(h as f32), h as f32, h as f32 / 2.0, color);
@@ -323,7 +330,7 @@ fn bar(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, percent: f32, color: Rgb
 
 /// One vertical bar per logical processor, each in its own 8-pixel column so the diff engine
 /// can update bars independently.
-fn thread_bars(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, threads: &[Smooth]) {
+fn thread_bars(cv: &mut Canvas, th: &Theme, x: i32, y: i32, w: i32, h: i32, threads: &[Smooth]) {
     if threads.is_empty() {
         return;
     }
@@ -331,10 +338,10 @@ fn thread_bars(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, threads: &[Smoot
     let bw = (pitch - 2).max(1);
     for (i, t) in threads.iter().enumerate() {
         let bx = x + i as i32 * pitch;
-        cv.fill_rect(bx, y, bw, h, TRACK);
+        cv.fill_rect(bx, y, bw, h, th.track);
         let fh = (h as f32 * t.value.clamp(0.0, 100.0) / 100.0).round() as i32;
         if fh > 0 {
-            let color = if t.value >= 85.0 { AMBER } else { ORANGE };
+            let color = if t.value >= 85.0 { th.accent2 } else { th.accent };
             cv.fill_rect(bx, y + h - fh, bw, fh, color);
         }
     }

@@ -52,7 +52,8 @@ pub enum Command {
 
 /// Panel orientation as encoded by the firmware (`100 + value` in SET_ORIENTATION).
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Orientation {
     #[default]
     Portrait = 0,

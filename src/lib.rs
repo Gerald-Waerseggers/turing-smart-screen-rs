@@ -5,7 +5,8 @@
 //! * [`diff`] - dirty-rectangle engine that keeps traffic within the panel's ~128 KB/s.
 //! * [`link`] - background sender that always transmits the newest frame.
 //! * [`replug`] - software replug (USB port power-cycle) for a locked-up panel.
-//! * [`canvas`], [`dashboard`], [`sensors`] - the system-monitor UI.
+//! * [`canvas`], [`dashboard`], [`theme`], [`sensors`] - the system-monitor UI.
+//! * [`settings`] - the settings file shared with the settings window.
 //! * [`shutdown`] - clean exit on Ctrl+C, console close, logoff and shutdown.
 
 pub mod app;
@@ -19,4 +20,6 @@ pub mod link;
 pub mod protocol;
 pub mod replug;
 pub mod sensors;
+pub mod settings;
 pub mod shutdown;
+pub mod theme;

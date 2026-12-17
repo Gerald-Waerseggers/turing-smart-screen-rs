@@ -1,0 +1,2 @@
+// Icon of the executables, for Explorer, Task Manager and the Start menu (see build.rs).
+1 ICON "turing-screen.ico"

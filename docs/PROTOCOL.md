@@ -160,7 +160,11 @@ scheduler tick, so when the panel is busy, stale images queue up behind each oth
    back, and whether the dashboard sent 50 to 160 small rectangles per second or 8 larger ones;
    four runs were stopped after 2 to 7 minutes without a lock-up. Over all 18 runs the panel
    locked up once every 3 minutes on average. Counting bitmaps, writes or bytes instead of time
-   fits the runs far worse. So the trigger looks independent of the data: the panel's firmware,
+   fits the runs far worse. Then the dashboard ran at sign-in for two hours with 45 lock-ups,
+   2.5 minutes apart on average (median 1.5 minutes, 4 s to 13 minutes). The rate was not
+   steady: one per 7 minutes until mid-afternoon, then one every 1 to 2 minutes. The dashboard
+   now logs the PC's load, GPU temperature and power with each lock-up, to tell whether they
+   follow load or heat. So the trigger looks independent of the data: the panel's firmware,
    its USB connection or the host's USB controller. Untested: whether it also happens while
    nothing is sent, and whether another port or cable avoids it. The vendor app is not immune:
    its log shows five "Failed to send serial data to device" errors in its first week on this
@@ -184,8 +188,8 @@ Measured with `turing-screen run --stats` on this unit, paced as above: 11 to 16
 second at 15 to 34 KB/s, about 4 to 5 rectangles per update, the link busy 22 to 44 % of the
 time.
 Before pacing it sent 15 to 17 updates per second using about 4 % of one CPU core and 65 MB of
-memory. It locks up about every 3 minutes (hazard 2) and, with the replug task installed, draws
-again 4 to 5 s later.
+memory. It locks up every 1 to 7 minutes on average (hazard 2) and, with the replug task
+installed, draws again 4 to 5 s later (median 4 s, at most 20 s over 45 lock-ups).
 
 ## Open questions
 

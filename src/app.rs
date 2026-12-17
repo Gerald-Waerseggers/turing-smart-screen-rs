@@ -7,9 +7,11 @@ use crate::diff::{self, DiffConfig};
 use crate::frame::Frame;
 use crate::link::{ExitAction, Link, LinkConfig, LinkStats};
 use crate::protocol::{self, Orientation, rgb565};
-use crate::sensors::{Sensors, win};
+use crate::sensors::{Sensors, Snapshot, win};
+use crate::settings::{self, Field, Pinned, Settings};
+use crate::theme::Theme;
 use anyhow::{Result, bail};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,14 +19,12 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug)]
 pub struct RunOptions {
     pub port: Option<String>,
-    /// Render rate. The link skips frames on its own when the panel cannot keep up.
-    pub fps: u32,
-    pub brightness: u8,
-    pub orientation: Orientation,
-    /// Sensor sampling period.
-    pub sample_ms: u64,
-    /// Leave the backlight on when exiting.
-    pub on_exit: ExitAction,
+    /// Theme, brightness, orientation, render rate (the link skips frames on its own when the
+    /// panel cannot keep up), sensor period, exit action and software replug.
+    pub settings: Settings,
+    /// Settings file to apply at start and follow while running, and the settings it may not
+    /// change (those given on the command line).
+    pub follow: Option<(PathBuf, Pinned)>,
     /// Report link statistics every 5 s.
     pub stats: bool,
     pub diff: DiffConfig,
@@ -36,26 +36,20 @@ pub struct RunOptions {
     pub settle: Duration,
     /// Most updates per second (0 = unlimited).
     pub max_rate: f64,
-    /// Power-cycle the panel's USB port when it locks up (see [`crate::replug`]).
-    pub replug: bool,
 }
 
 impl Default for RunOptions {
     fn default() -> Self {
         Self {
             port: None,
-            fps: 20,
-            brightness: 100,
-            orientation: Orientation::Portrait,
-            sample_ms: 500,
-            on_exit: ExitAction::Dim,
+            settings: Settings::default(),
+            follow: None,
             stats: false,
             diff: DiffConfig::default(),
             seconds: 0,
             pace: crate::device::DEFAULT_PACE,
             settle: Duration::ZERO,
             max_rate: 0.0,
-            replug: true,
         }
     }
 }
@@ -84,31 +78,47 @@ fn report(prev: &LinkStats, now: &LinkStats, secs: f64, frames: u64) -> String {
 
 /// Runs the system-monitor dashboard until `quit` is set.
 pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&str)) -> Result<()> {
-    if opts.orientation.is_landscape() {
+    // The settings in use: the file's, except those given on the command line.
+    let mut cur = opts.settings.clone();
+    let mut follow = None;
+    if let Some((path, pinned)) = &opts.follow {
+        let watch = settings::Watch::new(path.clone());
+        match Settings::load_from(path) {
+            Ok(Some(file)) => {
+                cur.merge(&file, pinned);
+                log(&format!("Using the settings in {}", path.display()));
+            }
+            Ok(None) => {}
+            Err(e) => log(&format!("Ignoring the settings file: {e:#}")),
+        }
+        follow = Some((watch, *pinned));
+    }
+    if cur.orientation.is_landscape() {
         bail!("the dashboard is laid out in portrait; use --orientation portrait or reverse-portrait");
     }
-    let mut dash = Dashboard::new(Fonts::system()?);
+    let mut dash = Dashboard::new(Fonts::system()?, cur.theme());
     let mut sensors = Sensors::new();
     let link = Link::start(LinkConfig {
         port: opts.port.clone(),
-        brightness: opts.brightness,
-        orientation: opts.orientation,
+        brightness: cur.brightness,
+        orientation: cur.orientation,
         diff: opts.diff,
-        on_exit: opts.on_exit,
+        on_exit: cur.on_exit,
         pace: opts.pace,
         settle: opts.settle,
         max_rate: opts.max_rate,
         hello: true,
-        replug: opts.replug,
+        replug: cur.replug,
     });
     log(&format!(
-        "Dashboard running at {} fps (sensors every {} ms). Press Ctrl+C to stop.",
-        opts.fps, opts.sample_ms
+        "Dashboard running at {} fps (sensors every {} ms, theme {}). Press Ctrl+C to stop.",
+        cur.fps,
+        cur.sample_ms,
+        cur.theme().label
     ));
 
-    let frame_time = Duration::from_secs_f64(1.0 / f64::from(opts.fps.clamp(1, 60)));
-    let sample_every = Duration::from_millis(opts.sample_ms.max(100));
     let mut next_sample = Instant::now();
+    let mut snap = Snapshot::default();
     let mut last = Instant::now();
     let mut window_start = Instant::now();
     let mut window_stats = link.stats();
@@ -121,8 +131,9 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
     while !quit.load(Ordering::Relaxed) && deadline.is_none_or(|d| Instant::now() < d) {
         let now = Instant::now();
         if now >= next_sample {
-            dash.update(&sensors.sample());
-            next_sample = now + sample_every;
+            snap = sensors.sample();
+            dash.update(&snap);
+            next_sample = now + Duration::from_millis(cur.sample_ms.max(100));
         }
         dash.animate((now - last).as_secs_f32());
         last = now;
@@ -131,6 +142,33 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
 
         if last_check.elapsed() >= Duration::from_millis(500) {
             last_check = Instant::now();
+            if let Some((watch, pinned)) = follow.as_mut()
+                && watch.changed()
+            {
+                match Settings::load_from(watch.path()) {
+                    Ok(Some(file)) => {
+                        let changed = cur.merge(&file, pinned);
+                        for field in &changed {
+                            match field {
+                                Field::Theme => dash.set_theme(cur.theme()),
+                                Field::Brightness => link.set_brightness(cur.brightness),
+                                Field::Orientation => link.set_orientation(cur.orientation),
+                                Field::SampleMs => next_sample = Instant::now(),
+                                Field::OnExit => link.set_on_exit(cur.on_exit),
+                                Field::Replug => link.set_replug(cur.replug),
+                                Field::Fps => {}
+                            }
+                        }
+                        if !changed.is_empty() {
+                            let list: Vec<String> = changed.iter().map(|&f| cur.describe(f)).collect();
+                            log(&format!("Settings changed: {}", list.join(", ")));
+                        }
+                    }
+                    // Removed: keep the settings in use.
+                    Ok(None) => {}
+                    Err(e) => log(&format!("Ignoring the changed settings file: {e:#}")),
+                }
+            }
             let st = link.stats();
             let state = (st.connected, st.connects);
             if reported != Some(state) && (st.connected || st.last_error.is_some()) {
@@ -140,8 +178,9 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
                 } else {
                     let err = st.last_error.as_deref().unwrap_or("");
                     // With replug on, the next line says what the link did about a lock-up.
-                    let hint = if opts.replug { "" } else { replug_hint(err) };
-                    log(&format!("Screen unavailable, retrying: {err}{hint}"));
+                    let hint = if cur.replug { "" } else { replug_hint(err) };
+                    // What the PC was doing, to tell what lock-ups coincide with.
+                    log(&format!("Screen unavailable, retrying: {err}{hint} [PC: {}]", conditions(&snap)));
                     if let Some(f) = &st.failure_log {
                         log(&format!("After {} writes. The writes before the failure are in {}", st.writes, f.display()));
                     }
@@ -163,6 +202,7 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
             window_start = Instant::now();
             window_frames = 0;
         }
+        let frame_time = Duration::from_secs_f64(1.0 / f64::from(cur.fps.clamp(1, 60)));
         if let Some(rest) = frame_time.checked_sub(now.elapsed()) {
             thread::sleep(rest);
         }
@@ -180,6 +220,31 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
         None => log(&format!("Stopped cleanly after {} writes.", st.writes)),
     }
     Ok(())
+}
+
+/// Load, temperatures and power from the latest sensor sample.
+fn conditions(s: &Snapshot) -> String {
+    let mut parts = Vec::new();
+    if let Some(v) = s.cpu_load {
+        let peak = s.cpu_threads.iter().copied().fold(0.0, f32::max);
+        parts.push(format!("CPU {v:.0} % (busiest thread {peak:.0} %)"));
+    }
+    if let Some(v) = s.cpu_temp {
+        parts.push(format!("CPU {v:.0} \u{00B0}C"));
+    }
+    if let Some(v) = s.gpu_load {
+        parts.push(format!("GPU {v:.0} %"));
+    }
+    if let Some(v) = s.gpu_temp {
+        parts.push(format!("GPU {v:.0} \u{00B0}C"));
+    }
+    if let Some(v) = s.gpu_power {
+        parts.push(format!("GPU {v:.0} W"));
+    }
+    if let (Some(r), Some(w)) = (s.disk_read, s.disk_write) {
+        parts.push(format!("disk {:.1} MB/s", (r + w) / 1024.0 / 1024.0));
+    }
+    if parts.is_empty() { "no readings".to_string() } else { parts.join(", ") }
 }
 
 /// Advice for errors that mean the panel's USB has locked up.
@@ -344,13 +409,14 @@ fn wire_time(pixel_bytes: u64, link: &SimLink) -> Duration {
 
 pub fn preview(
     out_path: &Path,
+    theme: Theme,
     seconds: u64,
     fps: u32,
     diff_cfg: DiffConfig,
     link: SimLink,
     log: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let mut dash = Dashboard::new(Fonts::system()?);
+    let mut dash = Dashboard::new(Fonts::system()?, theme);
     let mut sensors = Sensors::new();
     thread::sleep(Duration::from_millis(600));
     dash.update(&sensors.sample());

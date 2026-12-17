@@ -7,13 +7,14 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 use turing_screen::canvas::Rgb;
-use turing_screen::cli::{RunArgs, parse_orientation};
+use turing_screen::cli::{RunArgs, parse_orientation, theme_parser};
 use turing_screen::device::{self, Screen};
 use turing_screen::diff::DiffConfig;
 use turing_screen::frame::Frame;
 use turing_screen::protocol::{self, Orientation, SubRevision};
 use turing_screen::sensors::{Sensors, Snapshot, adl};
-use turing_screen::{app, replug, shutdown};
+use turing_screen::settings::{self, Settings};
+use turing_screen::{app, replug, shutdown, theme};
 
 #[derive(Parser)]
 #[command(name = "turing-screen", version, about)]
@@ -118,6 +119,9 @@ enum Cmd {
     Preview {
         #[arg(default_value = "preview.png")]
         out: PathBuf,
+        /// Color theme [default: from the settings file, else ember].
+        #[arg(long, ignore_case = true, value_parser = theme_parser())]
+        theme: Option<String>,
         /// Also run the dashboard for this many seconds and report the link load it needs.
         #[arg(long, default_value_t = 0)]
         simulate: u64,
@@ -179,7 +183,14 @@ fn dispatch(cli: Cli) -> Result<()> {
         Cmd::Replug { install, uninstall, status } => replug_cmd(install, uninstall, status),
         Cmd::Sensors { adl_dump, watch } => sensors(adl_dump, watch),
         Cmd::Stress { size, seconds, gap_ms, pause_ms } => stress(port, size, seconds, gap_ms, pause_ms),
-        Cmd::Preview { out: path, simulate, fps, command_cost, min_pixels, tile, gap_ms, settle_ms, max_rate } => {
+        Cmd::Preview { out: path, theme, simulate, fps, command_cost, min_pixels, tile, gap_ms, settle_ms, max_rate } => {
+            let theme = match theme.as_deref().and_then(theme::by_name) {
+                Some(t) => t,
+                None => settings::path()
+                    .and_then(|p| Settings::load_from(&p).ok().flatten())
+                    .map(|s| s.theme())
+                    .unwrap_or_default(),
+            };
             let d = DiffConfig::default();
             let cfg = DiffConfig {
                 command_cost: command_cost.unwrap_or(d.command_cost),
@@ -192,7 +203,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 settle: Duration::from_secs_f64(settle_ms.clamp(0.0, 1000.0) / 1000.0),
                 max_rate,
             };
-            app::preview(&path, simulate, fps, cfg, link, &mut out)
+            app::preview(&path, theme, simulate, fps, cfg, link, &mut out)
         }
     }
 }

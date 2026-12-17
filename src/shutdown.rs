@@ -70,6 +70,8 @@ struct Msg {
 unsafe extern "system" {
     fn SetConsoleCtrlHandler(handler: Option<HandlerRoutine>, add: i32) -> i32;
     fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> isize;
+    fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> isize;
+    fn CloseHandle(handle: isize) -> i32;
     fn GetLastError() -> u32;
     fn GetModuleHandleW(name: *const u16) -> isize;
 }
@@ -99,6 +101,8 @@ unsafe extern "system" {
 }
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const SYNCHRONIZE: u32 = 0x0010_0000;
 const CTRL_CLOSE_EVENT: u32 = 2;
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ENDSESSION: u32 = 0x0016;
@@ -132,6 +136,18 @@ pub fn single_instance(name: &str) -> bool {
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, n.as_ptr()) };
     // The handle is intentionally kept open for the life of the process.
     !(handle != 0 && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS)
+}
+
+/// Whether a process in this session holds the [`single_instance`] lock called `name`.
+pub fn instance_running(name: &str) -> bool {
+    let n = wide(&format!("Local\\{name}"));
+    let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, n.as_ptr()) };
+    if handle == 0 {
+        // A lock made by an elevated process may exist without letting us open it.
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    unsafe { CloseHandle(handle) };
+    true
 }
 
 unsafe extern "system" fn session_wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
