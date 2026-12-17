@@ -1,0 +1,441 @@
+//! High-level modes shared by the CLI and the windowless background binary.
+
+use crate::canvas::{Align, Canvas, Fonts, Rgb};
+use crate::dashboard::{self, Dashboard};
+use crate::device::Screen;
+use crate::diff::{self, DiffConfig};
+use crate::frame::Frame;
+use crate::link::{ExitAction, Link, LinkConfig, LinkStats};
+use crate::protocol::{self, Orientation, rgb565};
+use crate::sensors::{Sensors, win};
+use anyhow::{Result, bail};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct RunOptions {
+    pub port: Option<String>,
+    /// Render rate. The link skips frames on its own when the panel cannot keep up.
+    pub fps: u32,
+    pub brightness: u8,
+    pub orientation: Orientation,
+    /// Sensor sampling period.
+    pub sample_ms: u64,
+    /// Leave the backlight on when exiting.
+    pub on_exit: ExitAction,
+    /// Report link statistics every 5 s.
+    pub stats: bool,
+    pub diff: DiffConfig,
+    /// Stop after this many seconds (0 runs until stopped).
+    pub seconds: u64,
+    /// Minimum time between two USB writes.
+    pub pace: Duration,
+    /// Rest after each bitmap before the next command.
+    pub settle: Duration,
+    /// Most updates per second (0 = unlimited).
+    pub max_rate: f64,
+    /// Power-cycle the panel's USB port when it locks up (see [`crate::replug`]).
+    pub replug: bool,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            port: None,
+            fps: 20,
+            brightness: 100,
+            orientation: Orientation::Portrait,
+            sample_ms: 500,
+            on_exit: ExitAction::Dim,
+            stats: false,
+            diff: DiffConfig::default(),
+            seconds: 0,
+            pace: crate::device::DEFAULT_PACE,
+            settle: Duration::ZERO,
+            max_rate: 0.0,
+            replug: true,
+        }
+    }
+}
+
+fn report(prev: &LinkStats, now: &LinkStats, secs: f64, frames: u64) -> String {
+    let updates = now.updates - prev.updates;
+    let bytes = now.bytes - prev.bytes;
+    let rects = now.rects - prev.rects;
+    let busy = (now.busy - prev.busy).as_secs_f64();
+    let status = match (&now.port, now.connected) {
+        (Some(p), true) => format!("on {p}"),
+        _ => format!("disconnected ({})", now.last_error.as_deref().unwrap_or("waiting")),
+    };
+    format!(
+        "{status}: rendered {:.1} fps, sent {:.1} updates/s, {:.1} KB/s ({:.0}% link busy), \
+         {:.1} rects/update, {} writes, {} bytes received so far",
+        frames as f64 / secs,
+        updates as f64 / secs,
+        bytes as f64 / 1024.0 / secs,
+        busy / secs * 100.0,
+        if updates > 0 { rects as f64 / updates as f64 } else { 0.0 },
+        now.writes,
+        now.received,
+    )
+}
+
+/// Runs the system-monitor dashboard until `quit` is set.
+pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&str)) -> Result<()> {
+    if opts.orientation.is_landscape() {
+        bail!("the dashboard is laid out in portrait; use --orientation portrait or reverse-portrait");
+    }
+    let mut dash = Dashboard::new(Fonts::system()?);
+    let mut sensors = Sensors::new();
+    let link = Link::start(LinkConfig {
+        port: opts.port.clone(),
+        brightness: opts.brightness,
+        orientation: opts.orientation,
+        diff: opts.diff,
+        on_exit: opts.on_exit,
+        pace: opts.pace,
+        settle: opts.settle,
+        max_rate: opts.max_rate,
+        hello: true,
+        replug: opts.replug,
+    });
+    log(&format!(
+        "Dashboard running at {} fps (sensors every {} ms). Press Ctrl+C to stop.",
+        opts.fps, opts.sample_ms
+    ));
+
+    let frame_time = Duration::from_secs_f64(1.0 / f64::from(opts.fps.clamp(1, 60)));
+    let sample_every = Duration::from_millis(opts.sample_ms.max(100));
+    let mut next_sample = Instant::now();
+    let mut last = Instant::now();
+    let mut window_start = Instant::now();
+    let mut window_stats = link.stats();
+    let mut window_frames = 0u64;
+    let mut reported: Option<(bool, u64)> = None;
+    let mut reported_replug: (u64, Option<String>) = (0, None);
+    let mut last_check = Instant::now();
+
+    let deadline = (opts.seconds > 0).then(|| Instant::now() + Duration::from_secs(opts.seconds));
+    while !quit.load(Ordering::Relaxed) && deadline.is_none_or(|d| Instant::now() < d) {
+        let now = Instant::now();
+        if now >= next_sample {
+            dash.update(&sensors.sample());
+            next_sample = now + sample_every;
+        }
+        dash.animate((now - last).as_secs_f32());
+        last = now;
+        link.submit(dash.render(&win::local_time()));
+        window_frames += 1;
+
+        if last_check.elapsed() >= Duration::from_millis(500) {
+            last_check = Instant::now();
+            let st = link.stats();
+            let state = (st.connected, st.connects);
+            if reported != Some(state) && (st.connected || st.last_error.is_some()) {
+                reported = Some(state);
+                if st.connected {
+                    log(&format!("Screen connected on {}", st.port.as_deref().unwrap_or("?")));
+                } else {
+                    let err = st.last_error.as_deref().unwrap_or("");
+                    // With replug on, the next line says what the link did about a lock-up.
+                    let hint = if opts.replug { "" } else { replug_hint(err) };
+                    log(&format!("Screen unavailable, retrying: {err}{hint}"));
+                    if let Some(f) = &st.failure_log {
+                        log(&format!("After {} writes. The writes before the failure are in {}", st.writes, f.display()));
+                    }
+                }
+            }
+            let replug_state = (st.replugs, st.replug_note.clone());
+            if replug_state != reported_replug {
+                if let Some(note) = &st.replug_note {
+                    log(&format!("Panel locked up; {note} (software replugs so far: {}).", st.replugs));
+                }
+                reported_replug = replug_state;
+            }
+        }
+
+        if opts.stats && window_start.elapsed() >= Duration::from_secs(5) {
+            let st = link.stats();
+            log(&report(&window_stats, &st, window_start.elapsed().as_secs_f64(), window_frames));
+            window_stats = st;
+            window_start = Instant::now();
+            window_frames = 0;
+        }
+        if let Some(rest) = frame_time.checked_sub(now.elapsed()) {
+            thread::sleep(rest);
+        }
+    }
+    log("Stopping...");
+    let st = link.stop();
+    // A connection clears the error, so one that is still set happened in this connection.
+    match &st.last_error {
+        Some(e) => {
+            log(&format!("Stopped after {} writes; last error: {e}{}", st.writes, replug_hint(e)));
+            if let Some(f) = &st.failure_log {
+                log(&format!("The writes before the failure are in {}", f.display()));
+            }
+        }
+        None => log(&format!("Stopped cleanly after {} writes.", st.writes)),
+    }
+    Ok(())
+}
+
+/// Advice for errors that mean the panel's USB has locked up.
+fn replug_hint(err: &str) -> &'static str {
+    if err.contains("not functioning") || err.contains("stopped accepting data") {
+        " - the panel's USB has locked up; `turing-screen replug` brings it back"
+    } else {
+        ""
+    }
+}
+
+/// Measures the panel: raw throughput, the vendor's write pattern, per-command overhead and
+/// small-update latency.
+pub fn bench(port: Option<&str>, quick: bool, out: &mut dyn FnMut(&str)) -> Result<()> {
+    let mut s = Screen::open(port)?;
+    out(&format!("Port: {}", s.name()));
+    let t = Instant::now();
+    let rev = s.hello()?;
+    out(&format!("HELLO: {} ({} ms)", rev.describe(), t.elapsed().as_millis()));
+    s.screen_on()?;
+    s.set_orientation(Orientation::Portrait)?;
+    let (w, h) = s.size();
+    let full_bytes = 6 + usize::from(w) * usize::from(h) * 2;
+    let colors = [rgb565(255, 122, 0), rgb565(24, 26, 30), rgb565(255, 180, 48)];
+
+    // 1. Full frame: header, then all pixels in one write.
+    let mut times = Vec::new();
+    for i in 0..if quick { 1 } else { 3 } {
+        let f = Frame::new(w, h, colors[i % colors.len()]);
+        let t = Instant::now();
+        s.blit(0, 0, w, h, &f.pixels)?;
+        times.push(t.elapsed().as_secs_f64());
+    }
+    let mut sorted = times.clone();
+    sorted.sort_by(f64::total_cmp);
+    let median = sorted[sorted.len() / 2];
+    let rate = full_bytes as f64 / median;
+    let each: Vec<String> = times.iter().map(|t| format!("{:.0}", t * 1000.0)).collect();
+    out(&format!(
+        "Full frame:                     {:7.0} ms  ({:.0} KB/s, {:.2} fps; each: {} ms)",
+        median * 1000.0,
+        rate / 1024.0,
+        1.0 / median,
+        each.join(", ")
+    ));
+
+    // 2. The vendor app's pattern: width*8-byte chunks, one per 1 ms scheduler tick.
+    if !quick {
+        let f = Frame::new(w, h, colors[1]);
+        let mut bytes = Vec::new();
+        f.write_rect_le(f.full_rect(), &mut bytes);
+        let t = Instant::now();
+        s.send(&protocol::bitmap_header(0, 0, w, h))?;
+        for chunk in bytes.chunks(usize::from(w) * 8) {
+            s.send(chunk)?;
+            thread::sleep(Duration::from_millis(1));
+        }
+        out(&format!("Full frame, vendor chunking:    {:7.0} ms", t.elapsed().as_secs_f64() * 1000.0));
+    }
+
+    // 3. Per-command cost: the smallest blit the dashboard sends (16x4, two packets of pixels).
+    let n2 = if quick { 100 } else { 300 };
+    let t = Instant::now();
+    for i in 0..n2 {
+        let (x, y) = ((i % 20) as u16 * 16, 380 + (i / 20 % 25) as u16 * 4);
+        s.blit(x, y, 16, 4, &[colors[2]; 64])?;
+    }
+    let per_blit = t.elapsed().as_secs_f64() / n2 as f64;
+    out(&format!("16x4 blit (header + pixels):    {:7.2} ms each", per_blit * 1000.0));
+
+    // 4. A digit-sized update, the typical dashboard change.
+    let n3 = if quick { 30 } else { 120 };
+    let mut px = vec![0u16; 24 * 32];
+    let t = Instant::now();
+    for i in 0..n3 {
+        px.fill(colors[i % colors.len()]);
+        let (x, y) = (16 + (i % 10) as u16 * 29, 40 + (i / 10 % 9) as u16 * 36);
+        s.blit(x, y, 24, 32, &px)?;
+    }
+    let per = t.elapsed().as_secs_f64() / n3 as f64;
+    out(&format!("24x32 digit update:             {:7.2} ms each ({:.0} updates/s)", per * 1000.0, 1.0 / per));
+
+    s.blit(0, 0, w, h, &Frame::new(w, h, 0).pixels)?;
+    out("Done (screen left black).");
+    Ok(())
+}
+
+/// Animated demo: a sweeping gauge, a tenths-of-a-second clock and a live link meter.
+pub fn demo(port: Option<&str>, fps: u32, seconds: u64, brightness: u8, quit: &AtomicBool, log: &mut dyn FnMut(&str)) -> Result<()> {
+    let mut fonts = Fonts::system()?;
+    let link = Link::start(LinkConfig {
+        port: port.map(str::to_string),
+        brightness,
+        orientation: Orientation::Portrait,
+        diff: DiffConfig::default(),
+        on_exit: ExitAction::Keep,
+        pace: crate::device::DEFAULT_PACE,
+        settle: Duration::ZERO,
+        max_rate: 0.0,
+        hello: false,
+        replug: true,
+    });
+    let (w, h) = (dashboard::WIDTH, dashboard::HEIGHT);
+    let mut cv = Canvas::new(w, h, Rgb::BLACK);
+    let start = Instant::now();
+    let frame_time = Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 60)));
+    let (mut meter, mut meter_at, mut meter_stats) = (String::from("measuring..."), Instant::now(), link.stats());
+    while !quit.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(seconds) {
+        let now = Instant::now();
+        let t = start.elapsed().as_secs_f32();
+        cv.fill(Rgb::BLACK);
+        fonts.draw(&mut cv, 1, 18, 160.0, 40.0, "PARTIAL UPDATE DEMO", Rgb(255, 122, 0), Align::Center, false);
+        let v = (t * 0.9).sin() * 0.5 + 0.5;
+        cv.arc(160.0, 190.0, 110.0, 16.0, 225.0, 270.0, Rgb(44, 48, 56), true);
+        cv.arc(160.0, 190.0, 110.0, 16.0, 225.0, 270.0 * v, Rgb(255, 122, 0), true);
+        fonts.draw(&mut cv, 1, 56, 160.0, 210.0, &format!("{:.0}", v * 100.0), Rgb(238, 240, 244), Align::Center, true);
+        let lt = win::local_time();
+        let clock = format!("{:02}:{:02}:{:02}.{}", lt.hour, lt.minute, lt.second, lt.millis / 100);
+        fonts.draw(&mut cv, 0, 40, 160.0, 380.0, &clock, Rgb(238, 240, 244), Align::Center, true);
+        let bx = 20.0 + (t * 1.7).sin().abs() * 264.0;
+        cv.rounded_rect(bx, 404.0, 16.0, 16.0, 4.0, Rgb(255, 180, 48));
+        if meter_at.elapsed() >= Duration::from_secs(1) {
+            let st = link.stats();
+            let secs = meter_at.elapsed().as_secs_f64();
+            meter = format!(
+                "{:.0} updates/s  {:.0} KB/s",
+                (st.updates - meter_stats.updates) as f64 / secs,
+                (st.bytes - meter_stats.bytes) as f64 / 1024.0 / secs
+            );
+            log(&meter);
+            meter_stats = st;
+            meter_at = Instant::now();
+        }
+        fonts.draw(&mut cv, 0, 16, 160.0, 456.0, &meter, Rgb(134, 142, 154), Align::Center, true);
+        link.submit(cv.to_frame());
+        if let Some(rest) = frame_time.checked_sub(now.elapsed()) {
+            thread::sleep(rest);
+        }
+    }
+    link.wait_idle(Duration::from_secs(5));
+    link.stop();
+    Ok(())
+}
+
+/// Renders the dashboard with live sensors to a PNG, optionally simulating `seconds` of
+/// running to estimate the link load. Needs no screen.
+/// Link pacing for `preview`'s simulation.
+#[derive(Clone, Copy, Debug)]
+pub struct SimLink {
+    pub pace: Duration,
+    pub settle: Duration,
+    pub max_rate: f64,
+}
+
+/// Time the panel needs for one bitmap of `pixel_bytes`: a header write and 2,560-byte pixel
+/// writes, each at the panel's measured rate plus the pacing gap, then the settle time.
+fn wire_time(pixel_bytes: u64, link: &SimLink) -> Duration {
+    let writes = 1 + pixel_bytes.div_ceil(2560);
+    let transfer = (6 + pixel_bytes) as f64 / f64::from(protocol::MEASURED_BYTES_PER_SEC);
+    Duration::from_secs_f64(transfer) + link.pace * writes as u32 + link.settle
+}
+
+pub fn preview(
+    out_path: &Path,
+    seconds: u64,
+    fps: u32,
+    diff_cfg: DiffConfig,
+    link: SimLink,
+    log: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let mut dash = Dashboard::new(Fonts::system()?);
+    let mut sensors = Sensors::new();
+    thread::sleep(Duration::from_millis(600));
+    dash.update(&sensors.sample());
+    dash.settle();
+    let first = dash.render(&win::local_time());
+    dash.canvas().to_image().save(out_path)?;
+    log(&format!("Wrote {}", out_path.display()));
+    if seconds == 0 {
+        return Ok(());
+    }
+
+    // Simulate the link: an update starts only when the previous one is off the wire and the
+    // rate cap allows; frames rendered meanwhile are skipped, so their changes merge into the
+    // next update, as in `link.rs`.
+    let frame_time = Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 60)));
+    let min_interval = if link.max_rate > 0.0 { Duration::from_secs_f64(1.0 / link.max_rate) } else { Duration::ZERO };
+    let mut free_at = Instant::now();
+    let mut next_at = Instant::now();
+    let mut busy = Duration::ZERO;
+    let mut shown = first;
+    let (mut total, mut updates, mut frames, mut worst) = (0u64, 0u64, 0u64, 0u64);
+    // Bitmaps by pixel-data size: under 512 B, under 2 KB, under 8 KB, larger.
+    let mut sizes = [0u64; 4];
+    let mut next_sample = Instant::now();
+    let mut last = Instant::now();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(seconds) {
+        let now = Instant::now();
+        if now >= next_sample {
+            dash.update(&sensors.sample());
+            next_sample = now + Duration::from_millis(500);
+        }
+        dash.animate((now - last).as_secs_f32());
+        last = now;
+        let frame = dash.render(&win::local_time());
+        frames += 1;
+        if now >= free_at && now >= next_at {
+            let rects = diff::changed_rects(&shown, &frame, &diff_cfg);
+            if !rects.is_empty() {
+                let bytes = diff::wire_bytes(&rects);
+                let t: Duration = rects.iter().map(|r| wire_time(r.area() * 2, &link)).sum();
+                free_at = now + t;
+                next_at = now + min_interval;
+                busy += t;
+                updates += 1;
+                total += bytes;
+                worst = worst.max(bytes);
+                for r in &rects {
+                    let b = r.area() * 2;
+                    sizes[usize::from(b >= 512) + usize::from(b >= 2048) + usize::from(b >= 8192)] += 1;
+                }
+            }
+            shown = frame;
+        }
+        if let Some(rest) = frame_time.checked_sub(now.elapsed()) {
+            thread::sleep(rest);
+        }
+    }
+    let secs = start.elapsed().as_secs_f64();
+    let need = total as f64 / secs;
+    log(&format!(
+        "Simulated {secs:.0} s at {fps} fps: {frames} frames rendered, {updates} updates sent ({:.1}/s), \
+         {:.1} KB/s, link busy {:.0}%, worst update {:.1} KB = {:.0} ms on the wire. \
+         A full repaint would be {:.0} KB = {:.1} s.",
+        updates as f64 / secs,
+        need / 1024.0,
+        busy.as_secs_f64() / secs * 100.0,
+        worst as f64 / 1024.0,
+        worst as f64 / f64::from(protocol::MEASURED_BYTES_PER_SEC) * 1000.0,
+        (6.0 + f64::from(dashboard::WIDTH) * f64::from(dashboard::HEIGHT) * 2.0) / 1024.0,
+        (6.0 + f64::from(dashboard::WIDTH) * f64::from(dashboard::HEIGHT) * 2.0) / f64::from(protocol::MEASURED_BYTES_PER_SEC),
+    ));
+    let cmds: u64 = sizes.iter().sum();
+    log(&format!(
+        "Bitmaps: {:.1} per second ({:.1} per update). Under 512 B: {}, 512 B-2 KB: {}, 2-8 KB: {}, \
+         8 KB and up: {}. Settings: tile {}, command cost {} B, at least {} pixels.",
+        cmds as f64 / secs,
+        cmds as f64 / updates.max(1) as f64,
+        sizes[0],
+        sizes[1],
+        sizes[2],
+        sizes[3],
+        diff_cfg.tile,
+        diff_cfg.command_cost,
+        diff_cfg.min_pixels,
+    ));
+    Ok(())
+}

@@ -1,0 +1,163 @@
+# turing-screen
+
+A fast Rust driver and system monitor for the **Turing Smart Screen 3.5"** (USB `1A86:5722`).
+It replaces the vendor's Turing System Monitor. The protocol was reverse engineered from the
+vendor app with REA and measured on the device; see [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+![Dashboard preview](preview.png)
+
+## Why it is faster
+
+The panel accepts only about 125 KiB/s, so a full repaint always takes 2.4 s and shows as a
+top-to-bottom wipe. The vendor app redraws whole widgets on fixed intervals (CPU load once a
+second), so every update is one of those wipes.
+
+This program renders the whole dashboard in memory 20 times a second and compares it with what
+the panel shows. It then sends only the pixels that changed:
+
+* **Small updates.** A changed digit is a few hundred bytes. A typical update is 1 to 12 KB,
+  i.e. 10 to 95 ms on the wire, instead of a repaint.
+* **No backlog.** When the panel is busy, intermediate frames are skipped and the newest frame
+  goes next, so what you see is never more than one update old.
+* **Designed for the link.** Digits have fixed widths so only changed digits redraw.
+  Animations land exactly on their targets. Network graphs sweep like an oscilloscope instead
+  of scrolling, so each new sample touches a few columns.
+* **Low load.** On this PC the dashboard sends 11 to 16 updates per second at 15 to 34 KB/s,
+  about a quarter of what the panel can take.
+* **Framed like the vendor app.** Every image is sent as a header write followed by pixel
+  writes, at least 1 ms apart. The panel misdraws images otherwise; see
+  [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+It also recovers by itself: it reconnects when the screen is unplugged, reboots the panel when
+a previous session died in the middle of a transfer, and power-cycles the screen's USB port when
+the panel locks up (see [When the screen freezes](#when-the-screen-freezes)).
+
+## Build
+
+Needs Rust (stable) on Windows.
+
+```powershell
+cargo build --release
+```
+
+This builds `target\release\turing-screen.exe` (command line),
+`target\release\turing-screen-bg.exe` (the same dashboard without a console window) and
+`target\release\turing-screen-replug.exe` (the helper behind `turing-screen replug --install`).
+
+## Use
+
+Only one program can use the COM port: close Turing System Monitor first, and stop the
+dashboard if it starts at sign-in (see [Start at sign-in](#start-at-sign-in)).
+
+| Command | What it does |
+| --- | --- |
+| `turing-screen` | Run the dashboard (same as `turing-screen run`). Ctrl+C stops it cleanly. |
+| `turing-screen run --brightness 60 --fps 30 --stats` | Dashboard options; see `turing-screen run --help`. |
+| `turing-screen list` | List serial ports and mark the screen. |
+| `turing-screen info` | Identify the connected screen. |
+| `turing-screen bench` | Measure the panel's throughput and update latency. |
+| `turing-screen demo` | Animated demo of partial updates. |
+| `turing-screen image photo.jpg [--fill]` | Show an image. |
+| `turing-screen fill ff7a00` | Fill with a color. |
+| `turing-screen brightness 50`, `on` | Backlight. (`off` exists, but see the notes.) |
+| `turing-screen reset` | Reboot the panel, which also unsticks it. |
+| `turing-screen replug` | Power-cycle the screen's USB port, like unplugging and replugging it. `--install`, `--status`, `--uninstall`: see below. |
+| `turing-screen sensors [--watch] [--adl-dump]` | Show the sensor readings. |
+| `turing-screen preview out.png [--simulate 30]` | Render the dashboard to a PNG and estimate the link load, no screen needed. |
+| `turing-screen stress --size 16x4` | Diagnostic: send bitmaps of one size until the panel locks up. |
+
+The screen is found by its USB ID; add `--port COM3` to choose a port.
+
+## Start at sign-in
+
+`turing-screen-bg.exe` is the dashboard without a console window. It takes the same options as
+`run` and logs to `turing-screen-bg.log` next to itself. On sign-out or shutdown it finishes the
+current transfer and turns the backlight off. To start it whenever you sign in:
+
+```powershell
+pwsh -File scripts\autostart.ps1
+```
+
+This copies it to `%LOCALAPPDATA%\Programs\turing-screen`, so that rebuilding does not collide
+with the running dashboard, creates the scheduled task `Turing Screen Dashboard`, which starts it
+at your sign-in with your normal rights, and starts it now. It also disables the vendor app's
+own sign-in task (`turing system monitor python`), which would take the COM port. That task runs
+with administrator rights, so Windows asks for them to change it.
+
+* Dashboard options go in `-Arguments`, for example
+  `pwsh -File scripts\autostart.ps1 -Arguments "--brightness 60"`.
+* After rebuilding, run the script again to update the copy.
+* Other commands that use the screen (`run`, `bench`, `image`, ...) need the dashboard stopped
+  first: `Stop-ScheduledTask "Turing Screen Dashboard"`, and `Start-ScheduledTask` to restart it.
+* `pwsh -File scripts\autostart.ps1 -Uninstall` stops the dashboard, removes the task and the
+  copy, and enables the vendor app's sign-in task again if the script had disabled it.
+
+## When the screen freezes
+
+The panel's USB locks up at random: on the test unit about every 3 minutes on average, whether
+it was being sent hundreds of bitmaps per second or one. The screen keeps its last picture, and
+every write fails with "A device attached to the system is not functioning". Sending less does
+not help, and nothing sent over the serial port brings it back. Power-cycling its USB port
+does, which is what replugging the cable does too. `turing-screen replug` does it in software:
+it finds the hub port that holds the screen, checks that the hub reports the screen's USB ID on
+it, and cycles that port. The screen is back on USB within half a second.
+
+Windows lets only administrators cycle a USB port, so set it up once:
+
+```powershell
+.\target\release\turing-screen.exe replug --install
+```
+
+This asks for administrator rights once. It copies `turing-screen-replug.exe` to
+`C:\Program Files\turing-screen`, where only administrators can change it, and creates the
+scheduled task `turing-screen replug`, which runs it with administrator rights when started. The
+task has no schedule and the helper takes no input: all it can do is cycle the screen's port.
+Afterwards `turing-screen replug` needs no administrator rights, and the dashboard replugs the
+screen by itself when it locks up. The picture then freezes for 4 to 5 seconds while the panel
+reboots, and the dashboard repaints it, which takes another 2.5 seconds. Add `--no-replug` to
+`run` to turn this off.
+
+* `turing-screen replug --status` shows the screen's port, whether its USB responds and
+  whether the task is set up.
+* `turing-screen replug --uninstall` removes the task and the helper.
+* Without the task, run `turing-screen replug` in a terminal opened as administrator, or unplug
+  and replug the cable.
+* Since the lock-ups do not depend on what is sent, the cause is in the panel, its USB
+  connection or the PC's USB controller. Another USB header or port might avoid them
+  (untested).
+
+## Sensors
+
+No administrator rights are needed. CPU and GPU load, clocks, VRAM, network and disk come from
+Windows performance counters. GPU temperature, clock, fan and board power come from AMD's
+display library (`atiadlxx.dll`). Windows does not expose CPU temperature without a kernel
+driver, so the CPU panel shows the busiest thread's load instead.
+
+## Notes
+
+* **Brightness.** The vendor's config used 100 %. The upstream project warns that the 3.5"
+  panel can get hot at full brightness, so consider `--brightness 50` to 70.
+* **On exit** the dashboard dims the backlight to 0 (`--on-exit dim`). `--on-exit keep` leaves
+  the last frame lit. `--on-exit off` and `turing-screen off` send SCREEN_OFF. The test unit
+  once stopped answering on USB right after it, probably one of the random lock-ups (hazard 3
+  in [docs/PROTOCOL.md](docs/PROTOCOL.md)).
+* **Freezes** are recovered automatically once `turing-screen replug --install` has run; see
+  [When the screen freezes](#when-the-screen-freezes) and hazard 2 in
+  [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+## Layout
+
+| File | Purpose |
+| --- | --- |
+| `src/protocol.rs` | Wire format: command IDs, header packing, RGB565 |
+| `src/device.rs` | Serial port, commands, session marker and recovery |
+| `src/diff.rs` | Changed-rectangle detection with a byte cost model |
+| `src/link.rs` | Background sender: newest frame wins, reconnects, replugs after lock-ups |
+| `src/replug.rs` | USB port power-cycle and the scheduled task that allows it without a UAC prompt |
+| `src/canvas.rs` | Anti-aliased drawing and cached glyphs |
+| `src/dashboard.rs` | The 320x480 dashboard |
+| `src/sensors/` | PDH, Win32 and AMD ADL bindings |
+| `src/shutdown.rs` | Clean exit on Ctrl+C, console close, logoff and shutdown |
+| `src/bin/turing-screen-bg.rs` | The dashboard without a console window |
+| `src/bin/turing-screen-replug.rs` | The helper the replug task runs |
+| `scripts/autostart.ps1` | Starts the dashboard at sign-in, or undoes that |

@@ -1,0 +1,19 @@
+[package]
+name = "turing-screen"
+version = "0.1.0"
+edition = "2024"
+description = "Fast Rust driver and system monitor for the Turing Smart Screen 3.5\" (USB 1A86:5722)"
+default-run = "turing-screen"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serialport = { version = "4", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

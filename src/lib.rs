@@ -1,0 +1,22 @@
+//! Driver and system monitor for the Turing Smart Screen 3.5" (USB `1A86:5722`).
+//!
+//! * [`protocol`] - the reverse-engineered wire format (see `docs/PROTOCOL.md`).
+//! * [`device`] - serial transport, commands and recovery.
+//! * [`diff`] - dirty-rectangle engine that keeps traffic within the panel's ~128 KB/s.
+//! * [`link`] - background sender that always transmits the newest frame.
+//! * [`replug`] - software replug (USB port power-cycle) for a locked-up panel.
+//! * [`canvas`], [`dashboard`], [`sensors`] - the system-monitor UI.
+//! * [`shutdown`] - clean exit on Ctrl+C, console close, logoff and shutdown.
+
+pub mod app;
+pub mod canvas;
+pub mod cli;
+pub mod dashboard;
+pub mod device;
+pub mod diff;
+pub mod frame;
+pub mod link;
+pub mod protocol;
+pub mod replug;
+pub mod sensors;
+pub mod shutdown;
