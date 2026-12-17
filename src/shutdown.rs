@@ -138,6 +138,24 @@ pub fn single_instance(name: &str) -> bool {
     !(handle != 0 && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS)
 }
 
+/// A named lock that other processes see with [`instance_running`], held until dropped.
+pub struct NamedLock(isize);
+
+impl NamedLock {
+    /// Holds `Local\{name}`; `None` when Windows refuses to create it.
+    pub fn hold(name: &str) -> Option<Self> {
+        let n = wide(&format!("Local\\{name}"));
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, n.as_ptr()) };
+        (handle != 0).then_some(Self(handle))
+    }
+}
+
+impl Drop for NamedLock {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
 /// Whether a process in this session holds the [`single_instance`] lock called `name`.
 pub fn instance_running(name: &str) -> bool {
     let n = wide(&format!("Local\\{name}"));

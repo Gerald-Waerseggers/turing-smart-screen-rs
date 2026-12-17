@@ -3,7 +3,8 @@
     Starts the Turing screen dashboard when you sign in to Windows, or undoes that.
 
 .DESCRIPTION
-    Copies target\release\turing-screen-bg.exe and turing-screen-settings.exe to
+    Copies target\release\turing-screen-bg.exe, turing-screen-settings.exe and
+    turing-screen-replug.exe (which the settings window installs for freeze recovery) to
     %LOCALAPPDATA%\Programs\turing-screen, so that rebuilding the project does not collide with a
     running dashboard, adds "Turing Screen Settings" to the Start menu, and registers the scheduled
     task "Turing Screen Dashboard". The task starts the dashboard at your sign-in with your normal
@@ -101,13 +102,14 @@ if ($Uninstall) {
 }
 
 $build = Join-Path $PSScriptRoot "..\target\release"
-foreach ($file in "turing-screen-bg.exe", "turing-screen-settings.exe") {
+$Files = "turing-screen-bg.exe", "turing-screen-settings.exe", "turing-screen-replug.exe"
+foreach ($file in $Files) {
     if (-not (Test-Path (Join-Path $build $file))) {
         throw "$(Join-Path $build $file) not found; build it first with: cargo build --release"
     }
 }
 New-Item -ItemType Directory -Force -Path $Dir | Out-Null
-foreach ($file in "turing-screen-bg.exe", "turing-screen-settings.exe") {
+foreach ($file in $Files) {
     # A stopped process can hold its file for a moment.
     for ($try = 1; ; $try++) {
         try {
@@ -119,13 +121,13 @@ foreach ($file in "turing-screen-bg.exe", "turing-screen-settings.exe") {
         }
     }
 }
-Write-Host "Copied the dashboard and the settings window to $Dir."
+Write-Host "Copied the dashboard, the settings window and the replug helper to $Dir."
 
 $shell = New-Object -ComObject WScript.Shell
 $link = $shell.CreateShortcut($Shortcut)
 $link.TargetPath = $Gui
 $link.WorkingDirectory = $Dir
-$link.Description = "Theme, brightness and other settings of the Turing Smart Screen dashboard"
+$link.Description = "Designs, themes, brightness and tools for the Turing Smart Screen dashboard"
 $link.Save()
 Write-Host "Added 'Turing Screen Settings' to the Start menu."
 

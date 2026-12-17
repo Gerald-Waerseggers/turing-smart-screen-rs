@@ -1,7 +1,7 @@
 //! High-level modes shared by the CLI and the windowless background binary.
 
 use crate::canvas::{Align, Canvas, Fonts, Rgb};
-use crate::dashboard::{self, Dashboard};
+use crate::dashboard::{self, Dashboard, Design};
 use crate::device::Screen;
 use crate::diff::{self, DiffConfig};
 use crate::frame::Frame;
@@ -9,12 +9,22 @@ use crate::link::{ExitAction, Link, LinkConfig, LinkStats};
 use crate::protocol::{self, Orientation, rgb565};
 use crate::sensors::{Sensors, Snapshot, win};
 use crate::settings::{self, Field, Pinned, Settings};
+use crate::shutdown::{self, NamedLock};
 use crate::theme::Theme;
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// The dashboard's single-instance lock (see [`shutdown::single_instance`]).
+pub const DASHBOARD_LOCK: &str = "turing-screen-dashboard";
+/// Held by a program that needs the screen to itself, such as the settings window's screen
+/// tools. A running dashboard then lets go of the screen until the lock goes away, which also
+/// happens when that program ends.
+pub const PAUSE_LOCK: &str = "turing-screen-pause";
+/// Held by the dashboard while it has let go of the screen for [`PAUSE_LOCK`].
+pub const PAUSED_LOCK: &str = "turing-screen-paused";
 
 #[derive(Clone, Debug)]
 pub struct RunOptions {
@@ -36,6 +46,8 @@ pub struct RunOptions {
     pub settle: Duration,
     /// Most updates per second (0 = unlimited).
     pub max_rate: f64,
+    /// Let go of the screen while another program holds [`PAUSE_LOCK`].
+    pub pausable: bool,
 }
 
 impl Default for RunOptions {
@@ -50,6 +62,7 @@ impl Default for RunOptions {
             pace: crate::device::DEFAULT_PACE,
             settle: Duration::ZERO,
             max_rate: 0.0,
+            pausable: true,
         }
     }
 }
@@ -96,9 +109,9 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
     if cur.orientation.is_landscape() {
         bail!("the dashboard is laid out in portrait; use --orientation portrait or reverse-portrait");
     }
-    let mut dash = Dashboard::new(Fonts::system()?, cur.theme());
+    let mut dash = Dashboard::new(Fonts::system()?, cur.design(), cur.theme());
     let mut sensors = Sensors::new();
-    let link = Link::start(LinkConfig {
+    let link_config = |cur: &Settings| LinkConfig {
         port: opts.port.clone(),
         brightness: cur.brightness,
         orientation: cur.orientation,
@@ -109,11 +122,15 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
         max_rate: opts.max_rate,
         hello: true,
         replug: cur.replug,
-    });
+    };
+    // `None` while another program has the screen (see PAUSE_LOCK); `paused` tells it so.
+    let mut link = Some(Link::start(link_config(&cur)));
+    let mut paused: Option<NamedLock> = None;
     log(&format!(
-        "Dashboard running at {} fps (sensors every {} ms, theme {}). Press Ctrl+C to stop.",
+        "Dashboard running at {} fps (sensors every {} ms, {} design, {} theme). Press Ctrl+C to stop.",
         cur.fps,
         cur.sample_ms,
+        cur.design().label(),
         cur.theme().label
     ));
 
@@ -121,7 +138,7 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
     let mut snap = Snapshot::default();
     let mut last = Instant::now();
     let mut window_start = Instant::now();
-    let mut window_stats = link.stats();
+    let mut window_stats = LinkStats::default();
     let mut window_frames = 0u64;
     let mut reported: Option<(bool, u64)> = None;
     let mut reported_replug: (u64, Option<String>) = (0, None);
@@ -130,18 +147,38 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
     let deadline = (opts.seconds > 0).then(|| Instant::now() + Duration::from_secs(opts.seconds));
     while !quit.load(Ordering::Relaxed) && deadline.is_none_or(|d| Instant::now() < d) {
         let now = Instant::now();
-        if now >= next_sample {
-            snap = sensors.sample();
-            dash.update(&snap);
-            next_sample = now + Duration::from_millis(cur.sample_ms.max(100));
+        if let Some(link) = &link {
+            if now >= next_sample {
+                snap = sensors.sample();
+                dash.update(&snap);
+                next_sample = now + Duration::from_millis(cur.sample_ms.max(100));
+            }
+            dash.animate((now - last).as_secs_f32());
+            link.submit(dash.render(&win::local_time()));
+            window_frames += 1;
         }
-        dash.animate((now - last).as_secs_f32());
         last = now;
-        link.submit(dash.render(&win::local_time()));
-        window_frames += 1;
 
         if last_check.elapsed() >= Duration::from_millis(500) {
             last_check = Instant::now();
+            if opts.pausable {
+                let wanted = shutdown::instance_running(PAUSE_LOCK);
+                if wanted && let Some(l) = link.take() {
+                    log("Another program needs the screen; letting go of it.");
+                    // Leave the screen as it is for that program.
+                    l.set_on_exit(ExitAction::Keep);
+                    l.stop();
+                    paused = NamedLock::hold(PAUSED_LOCK);
+                    log("Paused.");
+                } else if !wanted && link.is_none() {
+                    paused = None;
+                    link = Some(Link::start(link_config(&cur)));
+                    (reported, reported_replug) = (None, (0, None));
+                    (window_stats, window_start, window_frames) = (LinkStats::default(), Instant::now(), 0);
+                    next_sample = Instant::now();
+                    log("Resumed.");
+                }
+            }
             if let Some((watch, pinned)) = follow.as_mut()
                 && watch.changed()
             {
@@ -149,14 +186,16 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
                     Ok(Some(file)) => {
                         let changed = cur.merge(&file, pinned);
                         for field in &changed {
-                            match field {
-                                Field::Theme => dash.set_theme(cur.theme()),
-                                Field::Brightness => link.set_brightness(cur.brightness),
-                                Field::Orientation => link.set_orientation(cur.orientation),
-                                Field::SampleMs => next_sample = Instant::now(),
-                                Field::OnExit => link.set_on_exit(cur.on_exit),
-                                Field::Replug => link.set_replug(cur.replug),
-                                Field::Fps => {}
+                            // A paused dashboard starts its next link with `cur`.
+                            match (field, &link) {
+                                (Field::Design, _) => dash.set_design(cur.design()),
+                                (Field::Theme, _) => dash.set_theme(cur.theme()),
+                                (Field::SampleMs, _) => next_sample = Instant::now(),
+                                (Field::Brightness, Some(l)) => l.set_brightness(cur.brightness),
+                                (Field::Orientation, Some(l)) => l.set_orientation(cur.orientation),
+                                (Field::OnExit, Some(l)) => l.set_on_exit(cur.on_exit),
+                                (Field::Replug, Some(l)) => l.set_replug(cur.replug),
+                                _ => {}
                             }
                         }
                         if !changed.is_empty() {
@@ -169,45 +208,57 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
                     Err(e) => log(&format!("Ignoring the changed settings file: {e:#}")),
                 }
             }
-            let st = link.stats();
-            let state = (st.connected, st.connects);
-            if reported != Some(state) && (st.connected || st.last_error.is_some()) {
-                reported = Some(state);
-                if st.connected {
-                    log(&format!("Screen connected on {}", st.port.as_deref().unwrap_or("?")));
-                } else {
-                    let err = st.last_error.as_deref().unwrap_or("");
-                    // With replug on, the next line says what the link did about a lock-up.
-                    let hint = if cur.replug { "" } else { replug_hint(err) };
-                    // What the PC was doing, to tell what lock-ups coincide with.
-                    log(&format!("Screen unavailable, retrying: {err}{hint} [PC: {}]", conditions(&snap)));
-                    if let Some(f) = &st.failure_log {
-                        log(&format!("After {} writes. The writes before the failure are in {}", st.writes, f.display()));
+            if let Some(st) = link.as_ref().map(Link::stats) {
+                let state = (st.connected, st.connects);
+                if reported != Some(state) && (st.connected || st.last_error.is_some()) {
+                    reported = Some(state);
+                    if st.connected {
+                        log(&format!("Screen connected on {}", st.port.as_deref().unwrap_or("?")));
+                    } else {
+                        let err = st.last_error.as_deref().unwrap_or("");
+                        // With replug on, the next line says what the link did about a lock-up.
+                        let hint = if cur.replug { "" } else { replug_hint(err) };
+                        // What the PC was doing, to tell what lock-ups coincide with.
+                        log(&format!("Screen unavailable, retrying: {err}{hint} [PC: {}]", conditions(&snap)));
+                        if let Some(f) = &st.failure_log {
+                            log(&format!("After {} writes. The writes before the failure are in {}", st.writes, f.display()));
+                        }
                     }
                 }
-            }
-            let replug_state = (st.replugs, st.replug_note.clone());
-            if replug_state != reported_replug {
-                if let Some(note) = &st.replug_note {
-                    log(&format!("Panel locked up; {note} (software replugs so far: {}).", st.replugs));
+                let replug_state = (st.replugs, st.replug_note.clone());
+                if replug_state != reported_replug {
+                    if let Some(note) = &st.replug_note {
+                        log(&format!("Panel locked up; {note} (software replugs so far: {}).", st.replugs));
+                    }
+                    reported_replug = replug_state;
                 }
-                reported_replug = replug_state;
             }
         }
 
-        if opts.stats && window_start.elapsed() >= Duration::from_secs(5) {
+        if opts.stats
+            && window_start.elapsed() >= Duration::from_secs(5)
+            && let Some(link) = &link
+        {
             let st = link.stats();
             log(&report(&window_stats, &st, window_start.elapsed().as_secs_f64(), window_frames));
             window_stats = st;
             window_start = Instant::now();
             window_frames = 0;
         }
-        let frame_time = Duration::from_secs_f64(1.0 / f64::from(cur.fps.clamp(1, 60)));
+        let frame_time = match link {
+            Some(_) => Duration::from_secs_f64(1.0 / f64::from(cur.fps.clamp(1, 60))),
+            None => Duration::from_millis(100),
+        };
         if let Some(rest) = frame_time.checked_sub(now.elapsed()) {
             thread::sleep(rest);
         }
     }
     log("Stopping...");
+    let Some(link) = link else {
+        drop(paused);
+        log("Stopped while paused.");
+        return Ok(());
+    };
     let st = link.stop();
     // A connection clears the error, so one that is still set happened in this connection.
     match &st.last_error {
@@ -258,7 +309,16 @@ fn replug_hint(err: &str) -> &'static str {
 
 /// Measures the panel: raw throughput, the vendor's write pattern, per-command overhead and
 /// small-update latency.
-pub fn bench(port: Option<&str>, quick: bool, out: &mut dyn FnMut(&str)) -> Result<()> {
+/// Stops early, leaving the screen as it is, when `stop` is set.
+pub fn bench(port: Option<&str>, quick: bool, stop: &AtomicBool, out: &mut dyn FnMut(&str)) -> Result<()> {
+    macro_rules! check_stop {
+        () => {
+            if stop.load(Ordering::Relaxed) {
+                out("Stopped.");
+                return Ok(());
+            }
+        };
+    }
     let mut s = Screen::open(port)?;
     out(&format!("Port: {}", s.name()));
     let t = Instant::now();
@@ -273,6 +333,7 @@ pub fn bench(port: Option<&str>, quick: bool, out: &mut dyn FnMut(&str)) -> Resu
     // 1. Full frame: header, then all pixels in one write.
     let mut times = Vec::new();
     for i in 0..if quick { 1 } else { 3 } {
+        check_stop!();
         let f = Frame::new(w, h, colors[i % colors.len()]);
         let t = Instant::now();
         s.blit(0, 0, w, h, &f.pixels)?;
@@ -293,6 +354,7 @@ pub fn bench(port: Option<&str>, quick: bool, out: &mut dyn FnMut(&str)) -> Resu
 
     // 2. The vendor app's pattern: width*8-byte chunks, one per 1 ms scheduler tick.
     if !quick {
+        check_stop!();
         let f = Frame::new(w, h, colors[1]);
         let mut bytes = Vec::new();
         f.write_rect_le(f.full_rect(), &mut bytes);
@@ -309,6 +371,7 @@ pub fn bench(port: Option<&str>, quick: bool, out: &mut dyn FnMut(&str)) -> Resu
     let n2 = if quick { 100 } else { 300 };
     let t = Instant::now();
     for i in 0..n2 {
+        check_stop!();
         let (x, y) = ((i % 20) as u16 * 16, 380 + (i / 20 % 25) as u16 * 4);
         s.blit(x, y, 16, 4, &[colors[2]; 64])?;
     }
@@ -320,6 +383,7 @@ pub fn bench(port: Option<&str>, quick: bool, out: &mut dyn FnMut(&str)) -> Resu
     let mut px = vec![0u16; 24 * 32];
     let t = Instant::now();
     for i in 0..n3 {
+        check_stop!();
         px.fill(colors[i % colors.len()]);
         let (x, y) = (16 + (i % 10) as u16 * 29, 40 + (i / 10 % 9) as u16 * 36);
         s.blit(x, y, 24, 32, &px)?;
@@ -407,16 +471,19 @@ fn wire_time(pixel_bytes: u64, link: &SimLink) -> Duration {
     Duration::from_secs_f64(transfer) + link.pace * writes as u32 + link.settle
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn preview(
     out_path: &Path,
+    design: Design,
     theme: Theme,
     seconds: u64,
     fps: u32,
     diff_cfg: DiffConfig,
     link: SimLink,
+    stop: &AtomicBool,
     log: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let mut dash = Dashboard::new(Fonts::system()?, theme);
+    let mut dash = Dashboard::new(Fonts::system()?, design, theme);
     let mut sensors = Sensors::new();
     thread::sleep(Duration::from_millis(600));
     dash.update(&sensors.sample());
@@ -443,7 +510,8 @@ pub fn preview(
     let mut next_sample = Instant::now();
     let mut last = Instant::now();
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(seconds) {
+    // Stopping early still reports what was simulated so far.
+    while start.elapsed() < Duration::from_secs(seconds) && !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= next_sample {
             dash.update(&sensors.sample());

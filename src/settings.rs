@@ -4,19 +4,21 @@
 //! `--settings`. A running dashboard watches the file and applies changes within a second;
 //! options given on its command line take precedence.
 
+use crate::dashboard::{self, Design};
 use crate::link::ExitAction;
 use crate::protocol::Orientation;
-use crate::theme;
+use crate::theme::{self, Theme};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Settings {
-    /// Color theme, by name (see [`theme::THEMES`]).
-    pub theme: String,
+    /// Dashboard design, by name (see [`dashboard::DESIGNS`]).
+    pub design: String,
     /// Backlight brightness in percent.
     pub brightness: u8,
     /// `portrait`, or `reverse-portrait` for a panel mounted upside down.
@@ -29,18 +31,24 @@ pub struct Settings {
     pub on_exit: ExitAction,
     /// Power-cycle the panel's USB port when it locks up.
     pub replug: bool,
+    /// Color theme of each design, by design and theme name (see [`theme::THEMES`]). A design
+    /// not listed uses its own. Last, because TOML puts tables after plain values; left out of
+    /// the file when empty.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub themes: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: theme::Theme::default().name.to_string(),
+            design: Design::default().name().to_string(),
             brightness: 100,
             orientation: Orientation::Portrait,
             fps: 20,
             sample_ms: 500,
             on_exit: ExitAction::Dim,
             replug: true,
+            themes: BTreeMap::new(),
         }
     }
 }
@@ -48,6 +56,8 @@ impl Default for Settings {
 /// One of the [`Settings`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
+    Design,
+    /// The theme of the design in use.
     Theme,
     Brightness,
     Orientation,
@@ -60,6 +70,8 @@ pub enum Field {
 /// Settings given on the command line, which the settings file does not override.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pinned {
+    pub design: bool,
+    /// The theme of every design.
     pub theme: bool,
     pub brightness: bool,
     pub orientation: bool,
@@ -70,15 +82,48 @@ pub struct Pinned {
 }
 
 impl Settings {
-    /// The theme, or the default one for an unknown name.
-    pub fn theme(&self) -> theme::Theme {
-        theme::by_name(&self.theme).unwrap_or_default()
+    /// The design, or the default one for an unknown name.
+    pub fn design(&self) -> Design {
+        dashboard::by_name(&self.design).unwrap_or_default()
     }
 
-    /// The same settings with every value in its valid range: the dashboard is laid out in
-    /// portrait, so a landscape orientation becomes portrait.
+    /// The theme chosen for `design`, else its own.
+    pub fn theme_for(&self, design: Design) -> Theme {
+        self.themes.get(design.name()).and_then(|t| theme::by_name(t)).unwrap_or_else(|| design.default_theme())
+    }
+
+    /// The theme of the design in use.
+    pub fn theme(&self) -> Theme {
+        self.theme_for(self.design())
+    }
+
+    /// Chooses `theme` for `design`. A design's own theme is not stored, so settings that look
+    /// the same compare equal.
+    pub fn set_theme(&mut self, design: Design, theme: Theme) {
+        if theme == design.default_theme() {
+            self.themes.remove(design.name());
+        } else {
+            self.themes.insert(design.name().to_string(), theme.name.to_string());
+        }
+    }
+
+    /// Chooses `theme` for every design.
+    pub fn set_theme_everywhere(&mut self, theme: Theme) {
+        for d in dashboard::DESIGNS {
+            self.set_theme(d.design, theme);
+        }
+    }
+
+    /// The same settings with every value in its valid range: unknown designs and themes are
+    /// dropped, and the dashboard is laid out in portrait, so a landscape orientation becomes
+    /// portrait.
     pub fn sanitized(mut self) -> Self {
-        self.theme = self.theme().name.to_string();
+        self.design = self.design().name().to_string();
+        for (design, theme) in std::mem::take(&mut self.themes) {
+            if let (Some(d), Some(t)) = (dashboard::by_name(&design), theme::by_name(&theme)) {
+                self.set_theme(d, t);
+            }
+        }
         self.brightness = self.brightness.min(100);
         if self.orientation.is_landscape() {
             self.orientation = Orientation::Portrait;
@@ -91,12 +136,20 @@ impl Settings {
     pub fn from_toml(text: &str) -> Result<Self> {
         // Some Windows editors start UTF-8 files with a byte-order mark.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        Ok(toml::from_str::<Settings>(text)?.sanitized())
+        let mut settings = toml::from_str::<Settings>(text)?;
+        // Before there were designs, `theme` was the theme of the one dashboard.
+        if let Ok(table) = toml::from_str::<toml::Table>(text)
+            && let Some(old) = table.get("theme").and_then(|v| v.as_str())
+        {
+            settings.themes.entry(Design::Classic.name().to_string()).or_insert_with(|| old.to_string());
+        }
+        Ok(settings.sanitized())
     }
 
     /// Takes the values of `newer` that are not `pinned`; returns the settings that changed.
     pub fn merge(&mut self, newer: &Settings, pinned: &Pinned) -> Vec<Field> {
         let mut changed = Vec::new();
+        let theme_before = self.theme();
         macro_rules! take {
             ($field:ident, $which:expr) => {
                 if !pinned.$field && self.$field != newer.$field {
@@ -105,7 +158,13 @@ impl Settings {
                 }
             };
         }
-        take!(theme, Field::Theme);
+        take!(design, Field::Design);
+        if !pinned.theme {
+            self.themes.clone_from(&newer.themes);
+        }
+        if self.theme() != theme_before {
+            changed.push(Field::Theme);
+        }
         take!(brightness, Field::Brightness);
         take!(orientation, Field::Orientation);
         take!(fps, Field::Fps);
@@ -118,6 +177,7 @@ impl Settings {
     /// A setting and its value, for logs.
     pub fn describe(&self, field: Field) -> String {
         match field {
+            Field::Design => format!("design {}", self.design().label()),
             Field::Theme => format!("theme {}", self.theme().label),
             Field::Brightness => format!("brightness {} %", self.brightness),
             Field::Orientation => match self.orientation {
@@ -208,32 +268,71 @@ mod tests {
 
     #[test]
     fn round_trips_and_fills_in_missing_values() {
-        let s = Settings { theme: "neon".into(), brightness: 60, on_exit: ExitAction::Keep, ..Settings::default() };
+        let mut s = Settings { design: "history".into(), brightness: 60, on_exit: ExitAction::Keep, ..Settings::default() };
+        s.set_theme(Design::History, theme::by_name("neon").unwrap());
         assert_eq!(Settings::from_toml(&s.to_toml()).unwrap(), s);
+        // No empty table when every design keeps its own theme.
+        let plain = Settings::default();
+        assert!(!plain.to_toml().contains("[themes]"));
+        assert_eq!(Settings::from_toml(&plain.to_toml()).unwrap(), plain);
         let partial = Settings::from_toml("brightness = 40\norientation = \"reverse-portrait\"\n").unwrap();
         assert_eq!(partial.brightness, 40);
         assert_eq!(partial.orientation, Orientation::ReversePortrait);
-        assert_eq!(partial.theme, "ember");
+        assert_eq!((partial.design(), partial.theme().name), (Design::Classic, "ember"));
         assert_eq!(partial.sample_ms, 500);
-        assert_eq!(Settings::from_toml("\u{feff}theme = \"neon\"\n").unwrap().theme, "neon");
+        assert_eq!(Settings::from_toml("\u{feff}brightness = 7\n").unwrap().brightness, 7);
+    }
+
+    #[test]
+    fn each_design_keeps_its_own_theme() {
+        let mut s = Settings::default();
+        assert_eq!(s.theme_for(Design::Focus).name, "arctic");
+        s.set_theme(Design::Focus, theme::by_name("crimson").unwrap());
+        // A design's own theme is not stored.
+        s.set_theme(Design::Classic, theme::by_name("ember").unwrap());
+        assert_eq!(s.themes.len(), 1);
+        s.design = "focus".into();
+        assert_eq!(s.theme().name, "crimson");
+        assert_eq!(s.theme_for(Design::Classic).name, "ember");
+        let text = s.to_toml();
+        assert!(text.contains("[themes]") && text.contains("focus = \"crimson\""), "{text}");
+        // A file from before designs: its theme was the classic design's.
+        let old = Settings::from_toml("theme = \"neon\"\n").unwrap();
+        assert_eq!((old.design(), old.theme().name), (Design::Classic, "neon"));
     }
 
     #[test]
     fn merge_skips_pinned_settings_and_reports_changes() {
         let mut cur = Settings::default();
-        let newer = Settings { theme: "arctic".into(), brightness: 50, fps: 30, ..Settings::default() };
+        let mut newer = Settings { brightness: 50, fps: 30, ..Settings::default() };
+        newer.set_theme(Design::Classic, theme::by_name("arctic").unwrap());
         let pinned = Pinned { brightness: true, ..Pinned::default() };
         assert_eq!(cur.merge(&newer, &pinned), vec![Field::Theme, Field::Fps]);
-        assert_eq!((cur.theme.as_str(), cur.brightness, cur.fps), ("arctic", 100, 30));
+        assert_eq!((cur.theme().name, cur.brightness, cur.fps), ("arctic", 100, 30));
         assert!(cur.merge(&newer, &pinned).is_empty());
         assert_eq!(cur.describe(Field::Theme), "theme Arctic");
+        // Another design brings its own theme.
+        let other = Settings { design: "clock".into(), ..newer.clone() };
+        assert_eq!(cur.merge(&other, &pinned), vec![Field::Design, Field::Theme]);
+        assert_eq!(cur.describe(Field::Design), "design Clock");
+        // A theme given on the command line holds for every design.
+        let mut given = Settings::default();
+        given.set_theme_everywhere(theme::by_name("paper").unwrap());
+        let pins = Pinned { theme: true, ..Pinned::default() };
+        let file = Settings { design: "clock".into(), themes: other.themes.clone(), ..Settings::default() };
+        assert_eq!(given.merge(&file, &pins), vec![Field::Design]);
+        assert_eq!(given.theme().name, "paper");
     }
 
     #[test]
     fn out_of_range_values_are_clamped() {
-        let s = Settings::from_toml("theme = \"nope\"\nbrightness = 250\nfps = 0\nsample-ms = 5\norientation = \"landscape\"\n")
-            .unwrap();
-        assert_eq!((s.theme.as_str(), s.brightness, s.fps, s.sample_ms), ("ember", 100, 1, 100));
+        let s = Settings::from_toml(
+            "design = \"nope\"\ntheme = \"nope\"\nbrightness = 250\nfps = 0\nsample-ms = 5\norientation = \"landscape\"\n\n\
+             [themes]\nfocus = \"nope\"\nnope = \"neon\"\n",
+        )
+        .unwrap();
+        assert_eq!((s.design(), s.theme().name, s.brightness, s.fps, s.sample_ms), (Design::Classic, "ember", 100, 1, 100));
+        assert!(s.themes.is_empty());
         assert_eq!(s.orientation, Orientation::Portrait);
         assert!(Settings::from_toml("brightness = \"high\"").is_err());
     }

@@ -1,20 +1,18 @@
 //! Command-line front end for the Turing Smart Screen 3.5" driver.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::{Duration, Instant};
-use turing_screen::canvas::Rgb;
-use turing_screen::cli::{RunArgs, parse_orientation, theme_parser};
-use turing_screen::device::{self, Screen};
+use std::time::Duration;
+use turing_screen::cli::{RunArgs, design_parser, parse_orientation, theme_parser};
+use turing_screen::device::Screen;
 use turing_screen::diff::DiffConfig;
-use turing_screen::frame::Frame;
-use turing_screen::protocol::{self, Orientation, SubRevision};
-use turing_screen::sensors::{Sensors, Snapshot, adl};
+use turing_screen::protocol::Orientation;
+use turing_screen::sensors::Sensors;
 use turing_screen::settings::{self, Settings};
-use turing_screen::{app, replug, shutdown, theme};
+use turing_screen::{app, dashboard, replug, shutdown, theme, tools};
 
 #[derive(Parser)]
 #[command(name = "turing-screen", version, about)]
@@ -103,7 +101,7 @@ enum Cmd {
     /// Diagnostic: send bitmaps of one size at random places until the panel fails.
     Stress {
         /// Bitmap size in pixels, WxH.
-        #[arg(long, default_value = "16x4", value_parser = parse_size)]
+        #[arg(long, default_value = "16x4", value_parser = tools::parse_size)]
         size: (u16, u16),
         /// Give up after this many seconds.
         #[arg(long, default_value_t = 180)]
@@ -119,7 +117,10 @@ enum Cmd {
     Preview {
         #[arg(default_value = "preview.png")]
         out: PathBuf,
-        /// Color theme [default: from the settings file, else ember].
+        /// Dashboard design [default: from the settings file, else classic].
+        #[arg(long, ignore_case = true, value_parser = design_parser())]
+        design: Option<String>,
+        /// Color theme [default: the design's from the settings file, else its own].
         #[arg(long, ignore_case = true, value_parser = theme_parser())]
         theme: Option<String>,
         /// Also run the dashboard for this many seconds and report the link load it needs.
@@ -161,36 +162,34 @@ fn dispatch(cli: Cli) -> Result<()> {
     let mut out = |m: &str| println!("{m}");
     match cli.command.unwrap_or_else(|| Cmd::Run(RunArgs::default())) {
         Cmd::Run(args) => {
-            if !shutdown::single_instance("turing-screen-dashboard") {
+            if !shutdown::single_instance(app::DASHBOARD_LOCK) {
                 bail!("another turing-screen dashboard is already running");
             }
             app::run_dashboard(&args.options(cli.port.clone()), shutdown::quit_flag(), &mut out)
         }
-        Cmd::List => list(),
-        Cmd::Info => info(port),
-        Cmd::Bench { quick } => app::bench(port, quick, &mut out),
+        Cmd::List => tools::list(&mut out),
+        Cmd::Info => tools::info(port, &mut out),
+        Cmd::Bench { quick } => app::bench(port, quick, shutdown::quit_flag(), &mut out),
         Cmd::Demo { fps, seconds, brightness } => {
             app::demo(port, fps, seconds, brightness, shutdown::quit_flag(), &mut out)
         }
-        Cmd::Image { path, fill, orientation } => show_image(port, &path, fill, orientation),
-        Cmd::Fill { color } => fill(port, &color),
+        Cmd::Image { path, fill, orientation } => tools::show_image(port, &path, fill, orientation, None, &mut out),
+        Cmd::Fill { color } => tools::fill(port, tools::parse_color(&color)?, None, &mut out),
         Cmd::Brightness { percent } => Screen::open(port)?.set_brightness(percent),
         Cmd::On => Screen::open(port)?.screen_on(),
         Cmd::Off => Screen::open(port)?.screen_off(),
-        Cmd::Clear => Screen::open(port)?.clear_white(),
-        Cmd::Black => Screen::open(port)?.to_black(),
-        Cmd::Reset => reset(port),
-        Cmd::Replug { install, uninstall, status } => replug_cmd(install, uninstall, status),
-        Cmd::Sensors { adl_dump, watch } => sensors(adl_dump, watch),
-        Cmd::Stress { size, seconds, gap_ms, pause_ms } => stress(port, size, seconds, gap_ms, pause_ms),
-        Cmd::Preview { out: path, theme, simulate, fps, command_cost, min_pixels, tile, gap_ms, settle_ms, max_rate } => {
-            let theme = match theme.as_deref().and_then(theme::by_name) {
-                Some(t) => t,
-                None => settings::path()
-                    .and_then(|p| Settings::load_from(&p).ok().flatten())
-                    .map(|s| s.theme())
-                    .unwrap_or_default(),
-            };
+        Cmd::Clear => tools::clear_white(port, None),
+        Cmd::Black => tools::to_black(port, None),
+        Cmd::Reset => tools::reset(port, &mut out),
+        Cmd::Replug { install, uninstall, status } => replug_cmd(install, uninstall, status, &mut out),
+        Cmd::Sensors { adl_dump, watch } => sensors(adl_dump, watch, &mut out),
+        Cmd::Stress { size, seconds, gap_ms, pause_ms } => {
+            tools::stress(port, size, seconds, gap_ms, pause_ms, shutdown::quit_flag(), &mut out)
+        }
+        Cmd::Preview { out: path, design, theme, simulate, fps, command_cost, min_pixels, tile, gap_ms, settle_ms, max_rate } => {
+            let file = settings::path().and_then(|p| Settings::load_from(&p).ok().flatten()).unwrap_or_default();
+            let design = design.as_deref().and_then(dashboard::by_name).unwrap_or_else(|| file.design());
+            let theme = theme.as_deref().and_then(theme::by_name).unwrap_or_else(|| file.theme_for(design));
             let d = DiffConfig::default();
             let cfg = DiffConfig {
                 command_cost: command_cost.unwrap_or(d.command_cost),
@@ -203,323 +202,52 @@ fn dispatch(cli: Cli) -> Result<()> {
                 settle: Duration::from_secs_f64(settle_ms.clamp(0.0, 1000.0) / 1000.0),
                 max_rate,
             };
-            app::preview(&path, theme, simulate, fps, cfg, link, &mut out)
+            app::preview(&path, design, theme, simulate, fps, cfg, link, shutdown::quit_flag(), &mut out)
         }
     }
 }
 
-fn list() -> Result<()> {
-    let ports = device::list_ports()?;
-    if ports.is_empty() {
-        println!("No serial ports found.");
-    }
-    for p in &ports {
-        let usb = p.usb.map_or("-".to_string(), |(v, d)| format!("USB {v:04X}:{d:04X}"));
-        let mark = if p.is_screen() { "  <- Turing Smart Screen" } else { "" };
-        println!(
-            "{:<6} {:<14} serial {:<16} {}{mark}",
-            p.name,
-            usb,
-            p.serial.as_deref().unwrap_or("-"),
-            p.product.as_deref().unwrap_or("")
-        );
-    }
-    if !ports.iter().any(|p| p.is_screen()) {
-        println!("The screen (USB 1A86:5722) is not connected.");
-    }
-    Ok(())
-}
-
-fn info(port: Option<&str>) -> Result<()> {
-    let mut s = Screen::open(port)?;
-    let t = Instant::now();
-    let rev = s.hello()?;
-    let ms = t.elapsed().as_millis();
-    println!("Port:    {}", s.name());
-    match rev {
-        SubRevision::Turing35 => println!("Model:   {} after {ms} ms", rev.describe()),
-        _ => println!("Model:   {} (replied in {ms} ms)", rev.describe()),
-    }
-    println!(
-        "Panel:   {}x{} RGB565, about {} KB/s, so a full frame takes {:.1} s",
-        protocol::NATIVE_WIDTH,
-        protocol::NATIVE_HEIGHT,
-        protocol::MEASURED_BYTES_PER_SEC / 1000,
-        (6.0 + f64::from(protocol::NATIVE_WIDTH) * f64::from(protocol::NATIVE_HEIGHT) * 2.0)
-            / f64::from(protocol::MEASURED_BYTES_PER_SEC)
-    );
-    Ok(())
-}
-
-fn parse_color(s: &str) -> Result<Rgb> {
-    let named = match s.to_ascii_lowercase().as_str() {
-        "black" => Some(Rgb(0, 0, 0)),
-        "white" => Some(Rgb(255, 255, 255)),
-        "red" => Some(Rgb(255, 0, 0)),
-        "green" => Some(Rgb(0, 255, 0)),
-        "blue" => Some(Rgb(0, 0, 255)),
-        "orange" => Some(Rgb(255, 122, 0)),
-        _ => None,
-    };
-    named.or_else(|| Rgb::parse_hex(s)).with_context(|| format!("'{s}' is not a color name or rrggbb hex value"))
-}
-
-fn fill(port: Option<&str>, color: &str) -> Result<()> {
-    let c = parse_color(color)?;
-    let mut s = Screen::open(port)?;
-    s.screen_on()?;
-    s.set_orientation(Orientation::Portrait)?;
-    let (w, h) = s.size();
-    s.blit(0, 0, w, h, &Frame::new(w, h, c.to_565()).pixels)
-}
-
-fn show_image(port: Option<&str>, path: &Path, fill: bool, orientation: Orientation) -> Result<()> {
-    let (w, h) = orientation.size();
-    let frame = Frame::load_image(path, w, h, fill)?;
-    let mut s = Screen::open(port)?;
-    s.screen_on()?;
-    s.set_orientation(orientation)?;
-    let t = Instant::now();
-    s.blit(0, 0, w, h, &frame.pixels)?;
-    println!("Shown in {:.1} s", t.elapsed().as_secs_f64());
-    Ok(())
-}
-
-fn reset(port: Option<&str>) -> Result<()> {
-    let s = Screen::open(port)?;
-    println!("Rebooting the panel on {}...", s.name());
-    let t = Instant::now();
-    let r = s.reboot();
-    match (r.dropped_off, r.port) {
-        (true, Some(p)) => println!("Rebooted; back on {p} after {:.1} s.", t.elapsed().as_secs_f64()),
-        (true, None) => println!("The panel dropped off USB and has not come back yet."),
-        (false, _) => println!("The panel did not drop off USB, so it may not have rebooted."),
-    }
-    Ok(())
-}
-
-fn replug_cmd(install: bool, uninstall: bool, status: bool) -> Result<()> {
+fn replug_cmd(install: bool, uninstall: bool, status: bool, out: tools::Out) -> Result<()> {
     if install {
         let helper = replug::install()?;
-        println!(
+        out(&format!(
             "Installed {} and the scheduled task \"{}\", which runs it with administrator rights when started.",
             helper.display(),
             replug::TASK_NAME
-        );
-        println!("`turing-screen replug` and the dashboard can now replug the screen without a UAC prompt.");
-        println!("Remove both with `turing-screen replug --uninstall`.");
+        ));
+        out("`turing-screen replug` and the dashboard can now replug the screen without a UAC prompt.");
+        out("Remove both with `turing-screen replug --uninstall`.");
         return Ok(());
     }
     if uninstall {
         replug::uninstall()?;
-        println!("Removed the scheduled task \"{}\" and {}.", replug::TASK_NAME, replug::install_dir().display());
+        out(&format!("Removed the scheduled task \"{}\" and {}.", replug::TASK_NAME, replug::install_dir().display()));
         return Ok(());
     }
     if status {
-        match replug::screen_port_status() {
-            Ok((screen, p)) => {
-                println!("Screen: {} on port {} of {}", screen.instance_id, screen.port, screen.hub_id);
-                println!(
-                    "Hub reports: {:04X}:{:04X} at address {}, connection status {}",
-                    p.vid, p.pid, p.address, p.status
-                );
-            }
-            Err(e) => println!("Screen: {e:#}"),
-        }
-        match device::find_screen_port()? {
-            Some(name) => match serialport::new(&name, protocol::BAUD).timeout(Duration::from_secs(2)).open() {
-                Ok(_) => println!("{name}: opens, so its USB is responding"),
-                Err(e) if e.to_string().contains("Access is denied") => {
-                    println!("{name}: in use by another program (a dashboard or Turing System Monitor?)")
-                }
-                Err(e) => println!("{name}: {e}"),
-            },
-            None => println!("No serial port for the screen."),
-        }
-        println!("This process runs as administrator: {}", if replug::is_elevated() { "yes" } else { "no" });
-        if replug::task_installed() {
-            println!("Replug task: installed ({})", replug::install_dir().join(replug::HELPER_EXE).display());
-        } else {
-            println!("Replug task: not installed (`turing-screen replug --install` sets it up)");
-        }
-        return Ok(());
+        return tools::replug_status(out);
     }
-    let before = replug::arrival_time();
-    let t = Instant::now();
-    let method = replug::request()?;
-    println!("Power-cycling the screen's USB port {}...", method.describe());
-    if !replug::wait_for_arrival(before, Duration::from_secs(10)) {
-        bail!("the screen did not come back on USB within 10 s");
-    }
-    let back = t.elapsed().as_secs_f64();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut port = None;
-    while port.is_none() && Instant::now() < deadline {
-        port = device::find_screen_port()?;
-        if port.is_none() {
-            thread::sleep(Duration::from_millis(100));
-        }
-    }
-    match port {
-        Some(p) => println!("Back on USB after {back:.1} s, as {p}."),
-        None => println!("Back on USB after {back:.1} s, but its serial port has not appeared yet."),
-    }
-    Ok(())
+    tools::replug_now(out)
 }
 
-fn parse_size(s: &str) -> Result<(u16, u16), String> {
-    let (w, h) = s.split_once(['x', 'X']).ok_or("expected WxH, e.g. 16x4")?;
-    let w: u16 = w.trim().parse().map_err(|_| "bad width")?;
-    let h: u16 = h.trim().parse().map_err(|_| "bad height")?;
-    if w == 0 || h == 0 || w > protocol::NATIVE_WIDTH || h > protocol::NATIVE_HEIGHT {
-        return Err(format!("size must be within {}x{}", protocol::NATIVE_WIDTH, protocol::NATIVE_HEIGHT));
-    }
-    Ok((w, h))
-}
-
-/// Sends bitmaps of one size, at random 4-pixel-aligned places and in random colors, as fast
-/// as the pacing allows, and stops at the first failure. Then checks whether the port can be
-/// opened again from this process.
-fn stress(port: Option<&str>, (w, h): (u16, u16), seconds: u64, gap_ms: f64, pause_ms: f64) -> Result<()> {
-    let mut s = Screen::open(port)?;
-    s.set_pace(Duration::from_secs_f64(gap_ms.clamp(0.0, 100.0) / 1000.0));
-    s.initialize(70, Orientation::Portrait, false)?;
-    let (sw, sh) = s.size();
-    let name = s.name().to_string();
-    let quit = shutdown::quit_flag();
-    let mut rng = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos() as u64 | 1;
-    let mut next = move || {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        rng
-    };
-    let mut px = vec![0u8; usize::from(w) * usize::from(h) * 2];
-    let pause = Duration::from_secs_f64(pause_ms.clamp(0.0, 1000.0) / 1000.0);
-    println!(
-        "Stressing {name} with {w}x{h} bitmaps ({} bytes each), {gap_ms} ms gaps, {pause_ms} ms pause, up to {seconds} s.",
-        px.len()
-    );
-    let start = Instant::now();
-    let mut report = start;
-    let mut count = 0u64;
-    while !quit.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(seconds) {
-        let x = (next() % u64::from((sw - w) / 4 + 1)) as u16 * 4;
-        let y = (next() % u64::from((sh - h) / 4 + 1)) as u16 * 4;
-        let c = (next() as u16).to_le_bytes();
-        for p in px.as_chunks_mut::<2>().0 {
-            *p = c;
-        }
-        if let Err(e) = s.bitmap(x, y, w, h, &px) {
-            println!(
-                "FAILED after {count} bitmaps and {} writes, {:.1} s in, at {}: {e:#}",
-                s.writes(),
-                start.elapsed().as_secs_f64(),
-                clock()
-            );
-            drop(s);
-            thread::sleep(Duration::from_secs(1));
-            match serialport::new(&name, protocol::BAUD).timeout(Duration::from_secs(2)).open() {
-                Ok(_) => println!("Reopening {name} from this process 1 s later: ok"),
-                Err(e) => println!("Reopening {name} from this process 1 s later: {e}"),
-            }
-            return Ok(());
-        }
-        count += 1;
-        if !pause.is_zero() {
-            thread::sleep(pause);
-        }
-        if report.elapsed() >= Duration::from_secs(10) {
-            report = Instant::now();
-            let t = start.elapsed().as_secs_f64();
-            println!("{t:6.1} s: {count} bitmaps ({:.0}/s), {} writes", count as f64 / t, s.writes());
-        }
-    }
-    let t = start.elapsed().as_secs_f64();
-    println!("No failure: {count} bitmaps in {t:.1} s ({:.0}/s), {} writes.", count as f64 / t, s.writes());
-    Ok(())
-}
-
-fn clock() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    format!("{:02}:{:02}:{:02} UTC", secs / 3600 % 24, secs / 60 % 60, secs % 60)
-}
-
-fn opt<T>(v: Option<T>, f: impl Fn(T) -> String) -> String {
-    v.map_or("--".to_string(), f)
-}
-
-fn rate(b: f64) -> String {
-    if b >= 1024.0 * 1024.0 { format!("{:.1} MB/s", b / 1024.0 / 1024.0) } else { format!("{:.0} KB/s", b / 1024.0) }
-}
-
-fn print_snapshot(s: &Snapshot) {
-    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-    println!(
-        "CPU      {} load   {} effective clock   {} temperature",
-        opt(s.cpu_load, |v| format!("{v:.1} %")),
-        opt(s.cpu_mhz, |v| format!("{:.2} GHz", v / 1000.0)),
-        opt(s.cpu_temp, |v| format!("{v:.0} C"))
-    );
-    let threads: Vec<String> = s.cpu_threads.iter().map(|v| format!("{v:.0}")).collect();
-    println!("Threads  [{}] %", threads.join(" "));
-    println!(
-        "GPU      {}: {} load   {} temperature   {} clock   {} power   {} fan",
-        s.gpu_name.as_deref().unwrap_or("?"),
-        opt(s.gpu_load, |v| format!("{v:.0} %")),
-        opt(s.gpu_temp, |v| format!("{v:.0} C")),
-        opt(s.gpu_mhz, |v| format!("{v:.0} MHz")),
-        opt(s.gpu_power, |v| format!("{v:.0} W")),
-        opt(s.gpu_fan_rpm, |v| format!("{v:.0} rpm"))
-    );
-    println!(
-        "VRAM     {} of {}",
-        opt(s.vram_used, |v| format!("{:.2} GB", v as f64 / GB)),
-        opt(s.vram_total, |v| format!("{:.1} GB", v as f64 / GB))
-    );
-    println!("RAM      {:.1} of {:.1} GB", s.ram_used as f64 / GB, s.ram_total as f64 / GB);
-    println!("Disk C:  {}", opt(s.disk_used, |(u, t)| format!("{:.0} of {:.0} GB", u as f64 / GB, t as f64 / GB)));
-    println!(
-        "Disk IO  {} read   {} write",
-        opt(s.disk_read, rate),
-        opt(s.disk_write, rate)
-    );
-    println!("Network  {} down   {} up", opt(s.net_down, rate), opt(s.net_up, rate));
-    println!("Uptime   {} h {:02} min", s.uptime_secs / 3600, s.uptime_secs / 60 % 60);
-}
-
-fn sensors(adl_dump: bool, watch: bool) -> Result<()> {
-    let mut sensors = Sensors::new();
+fn sensors(adl_dump: bool, watch: bool, out: tools::Out) -> Result<()> {
     if adl_dump {
-        let Some(a) = sensors.adl() else {
-            println!("AMD ADL (atiadlxx.dll) is not available.");
-            return Ok(());
-        };
-        for ad in &a.adapters {
-            println!("Adapter {} on bus {}: {}", ad.index, ad.bus, ad.name);
-            match a.query(ad.index) {
-                Some(log) => {
-                    for (i, v) in log.values.iter().enumerate() {
-                        if let Some(v) = v {
-                            println!("  [{i:3}] {:<26} {v}", adl::sensor_name(i));
-                        }
-                    }
-                }
-                None => println!("  (no PM log)"),
-            }
-        }
-        return Ok(());
+        return tools::adl_dump(out);
     }
+    let mut sensors = Sensors::new();
+    let quit = shutdown::quit_flag();
     // Rate counters need two samples.
     thread::sleep(Duration::from_millis(1000));
     loop {
-        print_snapshot(&sensors.sample());
-        if !watch || shutdown::quit_flag().load(Ordering::Relaxed) {
+        for line in tools::describe_snapshot(&sensors.sample()) {
+            out(&line);
+        }
+        if !watch || quit.load(Ordering::Relaxed) {
             return Ok(());
         }
-        println!();
+        out("");
         thread::sleep(Duration::from_millis(1000));
-        if shutdown::quit_flag().load(Ordering::Relaxed) {
+        if quit.load(Ordering::Relaxed) {
             return Ok(());
         }
     }

@@ -50,7 +50,7 @@ fn main() {
     let file = OpenOptions::new().create(true).append(!too_big).write(true).truncate(too_big).open(&path);
     *LOG.lock().unwrap() = file.ok();
 
-    if !shutdown::single_instance("turing-screen-dashboard") {
+    if !shutdown::single_instance(app::DASHBOARD_LOCK) {
         log("Another dashboard is already running; exiting.");
         return;
     }

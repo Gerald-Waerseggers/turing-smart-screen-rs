@@ -7,6 +7,7 @@
 //! * [`replug`] - software replug (USB port power-cycle) for a locked-up panel.
 //! * [`canvas`], [`dashboard`], [`theme`], [`sensors`] - the system-monitor UI.
 //! * [`settings`] - the settings file shared with the settings window.
+//! * [`tools`] - the screen tools behind the command line, shared with the settings window.
 //! * [`shutdown`] - clean exit on Ctrl+C, console close, logoff and shutdown.
 
 pub mod app;
@@ -23,3 +24,4 @@ pub mod sensors;
 pub mod settings;
 pub mod shutdown;
 pub mod theme;
+pub mod tools;

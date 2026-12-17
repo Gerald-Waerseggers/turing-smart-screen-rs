@@ -562,6 +562,10 @@ fn worker(shared: &Shared, cfg: &LinkConfig) {
         }
     }
 
+    // An exit action set just before stopping, with no frame since to pick it up.
+    if let Some(action) = std::mem::take(&mut shared.state.lock().unwrap().control).on_exit {
+        cfg.on_exit = action;
+    }
     if let Some(mut s) = screen {
         let result = match cfg.on_exit {
             ExitAction::Keep => Ok(()),

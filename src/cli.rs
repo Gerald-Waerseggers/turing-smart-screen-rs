@@ -1,6 +1,7 @@
 //! Command-line options shared by `turing-screen run` and the windowless `turing-screen-bg`.
 
 use crate::app::RunOptions;
+use crate::dashboard;
 use crate::diff::DiffConfig;
 use crate::link::ExitAction;
 use crate::protocol::Orientation;
@@ -20,13 +21,22 @@ pub fn theme_parser() -> PossibleValuesParser {
     PossibleValuesParser::new(theme::THEMES.iter().map(|t| t.name))
 }
 
+/// Design names, for `--design` and its help.
+pub fn design_parser() -> PossibleValuesParser {
+    PossibleValuesParser::new(dashboard::DESIGNS.iter().map(|d| d.name))
+}
+
 /// Options of the system-monitor dashboard.
 ///
-/// The first seven come from the settings file (see `turing-screen-settings`) when not given,
+/// The first eight come from the settings file (see `turing-screen-settings`) when not given,
 /// and the dashboard applies the file's later changes while it runs. Given here, they stay.
 #[derive(Args, Clone, Debug)]
 pub struct RunArgs {
-    /// Color theme [default: from the settings file, else ember].
+    /// Dashboard design [default: from the settings file, else classic].
+    #[arg(long, ignore_case = true, value_parser = design_parser())]
+    pub design: Option<String>,
+    /// Color theme, for every design [default: from the settings file, else each design's
+    /// own].
     #[arg(long, ignore_case = true, value_parser = theme_parser())]
     pub theme: Option<String>,
     /// Backlight brightness in percent [default: settings file, else 100].
@@ -106,17 +116,23 @@ impl RunArgs {
     /// The settings given here over the defaults, and which of them were given.
     pub fn given(&self) -> (Settings, Pinned) {
         let d = Settings::default();
+        let design = self.design.as_deref().and_then(dashboard::by_name);
         let theme = self.theme.as_deref().and_then(theme::by_name);
-        let settings = Settings {
-            theme: theme.map_or(d.theme, |t| t.name.to_string()),
+        let mut settings = Settings {
+            design: design.map_or(d.design, |x| x.name().to_string()),
             brightness: self.brightness.unwrap_or(d.brightness),
             orientation: self.orientation.unwrap_or(d.orientation),
             fps: self.fps.unwrap_or(d.fps),
             sample_ms: self.sample_ms.unwrap_or(d.sample_ms),
             on_exit: self.on_exit.unwrap_or(d.on_exit),
             replug: !self.no_replug,
+            themes: d.themes,
         };
+        if let Some(t) = theme {
+            settings.set_theme_everywhere(t);
+        }
         let pinned = Pinned {
+            design: design.is_some(),
             theme: theme.is_some(),
             brightness: self.brightness.is_some(),
             orientation: self.orientation.is_some(),
@@ -145,6 +161,7 @@ impl RunArgs {
             pace: std::time::Duration::from_secs_f64(self.gap_ms.clamp(0.0, 100.0) / 1000.0),
             settle: std::time::Duration::from_secs_f64(self.settle_ms.clamp(0.0, 1000.0) / 1000.0),
             max_rate: self.max_rate.clamp(0.0, 60.0),
+            pausable: true,
         }
     }
 }

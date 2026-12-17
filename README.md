@@ -44,7 +44,7 @@ This builds, in `target\release`:
 
 * `turing-screen.exe`, the command line;
 * `turing-screen-bg.exe`, the same dashboard without a console window;
-* `turing-screen-settings.exe`, the settings window (see [Settings and themes](#settings-and-themes));
+* `turing-screen-settings.exe`, the settings window (see [Settings, designs and themes](#settings-designs-and-themes));
 * `turing-screen-replug.exe`, the helper behind `turing-screen replug --install`.
 
 ## Use
@@ -55,7 +55,7 @@ dashboard if it starts at sign-in (see [Start at sign-in](#start-at-sign-in)).
 | Command | What it does |
 | --- | --- |
 | `turing-screen` | Run the dashboard (same as `turing-screen run`). Ctrl+C stops it cleanly. |
-| `turing-screen run --theme arctic --brightness 60 --stats` | Dashboard options; see `turing-screen run --help`. |
+| `turing-screen run --design focus --theme arctic --brightness 60 --stats` | Dashboard options; see `turing-screen run --help`. |
 | `turing-screen list` | List serial ports and mark the screen. |
 | `turing-screen info` | Identify the connected screen. |
 | `turing-screen bench` | Measure the panel's throughput and update latency. |
@@ -66,10 +66,11 @@ dashboard if it starts at sign-in (see [Start at sign-in](#start-at-sign-in)).
 | `turing-screen reset` | Reboot the panel, which also unsticks it. |
 | `turing-screen replug` | Power-cycle the screen's USB port, like unplugging and replugging it. `--install`, `--status`, `--uninstall`: see below. |
 | `turing-screen sensors [--watch] [--adl-dump]` | Show the sensor readings. |
-| `turing-screen preview out.png [--theme neon] [--simulate 30]` | Render the dashboard to a PNG and estimate the link load, no screen needed. |
+| `turing-screen preview out.png [--design history] [--theme neon] [--simulate 30]` | Render the dashboard to a PNG and estimate the link load, no screen needed. |
 | `turing-screen stress --size 16x4` | Diagnostic: send bitmaps of one size until the panel locks up. |
 
-The screen is found by its USB ID; add `--port COM3` to choose a port.
+The screen is found by its USB ID; add `--port COM3` to choose a port. The settings window's
+**Advanced** tab has these tools too (see [Advanced tools](#advanced-tools)).
 
 ## Start at sign-in
 
@@ -81,58 +82,97 @@ current transfer and turns the backlight off. To start it whenever you sign in:
 pwsh -File scripts\autostart.ps1
 ```
 
-This copies it and the settings window to `%LOCALAPPDATA%\Programs\turing-screen`, so that
+This copies it, the settings window and the replug helper to `%LOCALAPPDATA%\Programs\turing-screen`, so that
 rebuilding does not collide with the running dashboard, and adds **Turing Screen Settings** to
 the Start menu. It creates the scheduled task `Turing Screen Dashboard`, which starts the
 dashboard at your sign-in with your normal rights, and starts it now. It also disables the
 vendor app's own sign-in task (`turing system monitor python`), which would take the COM port.
 That task runs with administrator rights, so Windows asks for them to change it, once.
 
-In the background the dashboard uses about 3.5% of one CPU core (0.2% of this PC's 16 threads),
-10 MB of memory and 15 to 35 KB/s of USB traffic.
+In the background the dashboard uses about 3.5% of one CPU core (0.2% of this PC's 16 threads)
+and 15 to 35 KB/s of USB traffic. It commits about 52 MB of memory, of which Windows keeps about
+10 MB in RAM once the dashboard has run for a while.
 
 * Dashboard options go in `-Arguments`, for example `-Arguments "--port COM4"`. A setting given
   there, such as `--brightness 60`, stays fixed: the settings window cannot change it.
 * After rebuilding, run the script again to update the copies.
 * Other commands that use the screen (`run`, `bench`, `image`, ...) need the dashboard stopped
   first: `Stop-ScheduledTask "Turing Screen Dashboard"`, and `Start-ScheduledTask` to restart it.
+  The settings window's tools need not: they pause the dashboard (see [Advanced tools](#advanced-tools)).
 * `pwsh -File scripts\autostart.ps1 -Uninstall` stops the dashboard, removes the task, the
   Start menu entry and the copies, and enables the vendor app's sign-in task again if the script
   had disabled it. Your settings stay in `%APPDATA%\turing-screen`.
 
-## Settings and themes
+## Settings, designs and themes
 
 **Turing Screen Settings** (`turing-screen-settings.exe`) shows the dashboard with the settings
-you pick, drawn by the dashboard's own code from this PC's sensors, so you see a theme before you
-use it. It never opens the COM port, so it runs alongside the dashboard.
+you pick, drawn by the dashboard's own code from this PC's sensors, so you see a design before
+you use it.
 
 ![Settings window](docs/settings.png)
 
-* **Theme**: Ember (the original orange), Arctic, Phosphor, Neon, Crimson, Graphite and Paper,
-  a light one.
-* **Screen**: brightness (the preview dims to match), upright or upside down, animation frame
-  rate and how often the sensors are read.
-* **Behavior**: what the backlight does when the dashboard stops, and whether the dashboard
-  recovers from freezes by itself.
+The **Design** tab picks the layout, from live miniatures, and its color theme:
+
+| Design | What it shows |
+| --- | --- |
+| Classic | Gauges for the CPU and GPU, with memory, disk and network: the original layout |
+| Focus | CPU and GPU load in numbers you can read across the room |
+| History | Graphs of the last minutes of CPU, GPU and network activity |
+| Cores | The load of every processor thread, with the GPU and memory |
+| Clock | A large clock and date, with small CPU, GPU and memory gauges |
+
+Each design keeps its own theme: Ember (the original orange), Arctic, Phosphor, Neon, Crimson,
+Graphite or Paper, a light one. **Save picture...** writes the preview to a PNG at the screen's
+resolution.
+
+The **Screen** tab has the brightness (the preview dims to match), upright or upside down, the
+animation frame rate, how often the sensors are read, what the backlight does when the dashboard
+stops, and whether the dashboard recovers from freezes by itself.
 
 **Apply** (Ctrl+S) saves the settings to `%APPDATA%\turing-screen\settings.toml`. A running
-dashboard checks that file twice a second and applies changes at once. A new theme repaints the
-whole screen, which takes 2.4 s. The bottom line of the window says whether the dashboard is
-running, with a button that starts its scheduled task when it is not.
+dashboard checks that file twice a second and applies changes at once. A new design or theme
+repaints the whole screen, which takes 2.4 s. The bottom line of the window says whether the
+dashboard is running, with a button that starts its scheduled task when it is not.
 
 Options given on the command line override the file and stay fixed while the dashboard runs.
 `--settings FILE` uses another file (the settings window takes it too) and `--no-settings`
 ignores it. The file is plain TOML, and every line is optional:
 
 ```toml
-theme = "arctic"
+design = "focus"           # classic, focus, history, cores or clock
 brightness = 80
 orientation = "portrait"   # or "reverse-portrait"
 fps = 20
 sample-ms = 500
 on-exit = "dim"            # keep, dim or off
 replug = true
+
+[themes]                   # a design not listed here uses its own theme
+focus = "crimson"
+classic = "paper"
 ```
+
+The designs' own themes are Ember for Classic, Arctic for Focus, Phosphor for History, Neon for
+Cores and Graphite for Clock. `--theme` on the command line holds for every design, and a
+`theme = "..."` line from an older version counts as Classic's theme.
+
+### Advanced tools
+
+The **Advanced** tab has the command line's tools, with their output below them:
+
+* **Screen**: brightness, backlight on and off, fill with a color, and show an image (browse
+  for it or drop it on the window), whole or cropped to fill, in any orientation.
+* **Device**: the port the tools use, identify the panel, list the serial ports, reboot the panel.
+* **Freeze recovery**: replug the screen now, check its USB connection, and install or remove the
+  replug helper (see [When the screen freezes](#when-the-screen-freezes)).
+* **Diagnostics**: the benchmark, the demo, the stress test, a test run of the dashboard with
+  other link settings, and a simulation of the link load without the screen.
+* **Sensors**: the live readings, and every sensor AMD's driver reports.
+* **Dashboard log**: the background dashboard's log, or only its freezes and recoveries.
+
+A tool that uses the screen first pauses a running dashboard, which lets go of the COM port. The
+dashboard stays paused, so the tool's picture stays on the screen, until **Resume** at the bottom
+of the window, or until the window closes. Long tools have a **Stop** button.
 
 ## When the screen freezes
 
@@ -151,7 +191,8 @@ Windows lets only administrators cycle a USB port, so set it up once:
 .\target\release\turing-screen.exe replug --install
 ```
 
-This asks for administrator rights once. It copies `turing-screen-replug.exe` to
+This asks for administrator rights once; the settings window's **Install...** button, in
+**Advanced** > **Freeze recovery**, does the same. It copies `turing-screen-replug.exe` to
 `C:\Program Files\turing-screen`, where only administrators can change it, and creates the
 scheduled task `turing-screen replug`, which runs it with administrator rights when started. The
 task has no schedule and the helper takes no input: all it can do is cycle the screen's port.
@@ -200,13 +241,15 @@ driver, so the CPU panel shows the busiest thread's load instead.
 | `src/link.rs` | Background sender: newest frame wins, reconnects, replugs after lock-ups |
 | `src/replug.rs` | USB port power-cycle and the scheduled task that allows it without a UAC prompt |
 | `src/canvas.rs` | Anti-aliased drawing and cached glyphs |
-| `src/dashboard.rs` | The 320x480 dashboard |
+| `src/dashboard/` | The 320x480 designs: `mod.rs` keeps the readings, animation and shared drawing, and each design has its own file |
+| `src/app.rs` | The dashboard loop, with pausing for the settings window; the benchmark, demo and simulation |
+| `src/tools.rs` | The other tools, shared by the command line and the settings window |
 | `src/theme.rs` | The color themes |
 | `src/settings.rs` | The settings file, shared with the settings window |
 | `src/sensors/` | PDH, Win32 and AMD ADL bindings |
 | `src/shutdown.rs` | Clean exit on Ctrl+C, console close, logoff and shutdown |
 | `src/bin/turing-screen-bg.rs` | The dashboard without a console window |
 | `src/bin/turing-screen-replug.rs` | The helper the replug task runs |
-| `src/bin/turing-screen-settings.rs` | The settings window, with the live preview (egui) |
+| `src/bin/turing-screen-settings/` | The settings window (egui): `main.rs` the Design and Screen tabs with the live preview, `advanced.rs` the Advanced tab, `dialog.rs` the Windows file dialogs |
 | `assets/`, `build.rs` | The icon, embedded in the executables when the Windows SDK is installed |
 | `scripts/autostart.ps1` | Starts the dashboard at sign-in, or undoes that |
