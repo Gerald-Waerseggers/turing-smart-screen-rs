@@ -12,11 +12,13 @@ mod classic;
 mod clock;
 mod cores;
 mod focus;
+mod gaming;
 mod history;
 
 use crate::canvas::{Align, Canvas, Fonts, Rgb};
 use crate::frame::Frame;
 use crate::sensors::Snapshot;
+use crate::sensors::fps::{Api, Fps, GameFps};
 use crate::sensors::win::LocalTime;
 use crate::theme::{self, Theme};
 
@@ -39,6 +41,7 @@ pub enum Design {
     History,
     Cores,
     Clock,
+    Gaming,
 }
 
 /// What the settings window and the command line say about a design.
@@ -90,6 +93,13 @@ pub const DESIGNS: &[DesignInfo] = &[
         label: "Clock",
         summary: "A large clock and date, with small CPU, GPU and memory gauges",
         theme: "graphite",
+    },
+    DesignInfo {
+        design: Design::Gaming,
+        name: "gaming",
+        label: "Gaming",
+        summary: "The game's frame rate and lows, then GPU and CPU; Classic while no game runs",
+        theme: "crimson",
     },
 ];
 
@@ -148,6 +158,12 @@ impl Sweep {
         Self { cols: vec![None; width], cursor: 0, floor }
     }
 
+    /// Empties the graph.
+    fn clear(&mut self) {
+        self.cols.fill(None);
+        self.cursor = 0;
+    }
+
     fn push(&mut self, v: f32) {
         let n = self.cols.len();
         self.cols[self.cursor] = Some(v.max(0.0));
@@ -202,6 +218,8 @@ struct Live {
     ram: Smooth,
     disk: Smooth,
     vram: Smooth,
+    /// Frames per second of the game (Gaming).
+    fps: Smooth,
     threads: Vec<Smooth>,
     snap: Snapshot,
 }
@@ -216,6 +234,10 @@ impl Live {
             (Some(u), Some(t)) => percent(u, t),
             _ => 0.0,
         };
+        self.fps.target = match &s.fps {
+            Fps::Game(g) => g.fps,
+            _ => 0.0,
+        };
         self.threads.resize(s.cpu_threads.len(), Smooth::default());
         for (sm, &v) in self.threads.iter_mut().zip(&s.cpu_threads) {
             sm.target = v;
@@ -224,7 +246,7 @@ impl Live {
     }
 
     fn animate(&mut self, dt: f32) {
-        for sm in [&mut self.cpu, &mut self.gpu, &mut self.ram, &mut self.disk, &mut self.vram] {
+        for sm in [&mut self.cpu, &mut self.gpu, &mut self.ram, &mut self.disk, &mut self.vram, &mut self.fps] {
             sm.step(dt, 0.16);
         }
         for sm in &mut self.threads {
@@ -247,12 +269,15 @@ pub struct Dashboard {
     fonts: Fonts,
     design: Design,
     theme: Theme,
+    /// Classic's theme, for the Gaming design's Classic while no game is in front.
+    classic_theme: Theme,
     canvas: Canvas,
     live: Live,
     // The designs with graphs. Each takes every sample, whichever design is shown, so a
     // switch shows full graphs.
     classic: classic::Classic,
     history: history::History,
+    gaming: gaming::Gaming,
 }
 
 impl Dashboard {
@@ -261,10 +286,12 @@ impl Dashboard {
             fonts,
             design,
             theme,
+            classic_theme: Design::Classic.default_theme(),
             canvas: Canvas::new(WIDTH, HEIGHT, theme.bg),
             live: Live::default(),
             classic: classic::Classic::new(),
             history: history::History::new(),
+            gaming: gaming::Gaming::new(),
         }
     }
 
@@ -273,6 +300,7 @@ impl Dashboard {
         self.live.update(s);
         self.classic.sample(s);
         self.history.sample(s);
+        self.gaming.sample(s);
     }
 
     /// Advances animations by `dt` seconds.
@@ -308,15 +336,30 @@ impl Dashboard {
         self.theme = theme;
     }
 
+    /// The theme the Gaming design shows Classic in while no game is in front.
+    pub fn set_classic_theme(&mut self, theme: Theme) {
+        self.classic_theme = theme;
+    }
+
+    /// What [`Self::render`] draws: the design and theme in use, but Classic in its own theme
+    /// for the Gaming design while no game is in front on the main screen.
+    pub fn shown(&self) -> (Design, Theme) {
+        match (self.design, &self.live.snap.fps) {
+            (Design::Gaming, Fps::Idle) => (Design::Classic, self.classic_theme),
+            _ => (self.design, self.theme),
+        }
+    }
+
     pub fn render(&mut self, t: &LocalTime) -> Frame {
-        self.render_as(self.design, self.theme, t)
+        let (design, theme) = self.shown();
+        self.render_as(design, theme, t)
     }
 
     /// Draws `design` in `theme` from the same values, without changing what [`Self::render`]
     /// draws (the settings window uses it for its miniatures).
     pub fn render_as(&mut self, design: Design, theme: Theme, t: &LocalTime) -> Frame {
         let th = &theme;
-        let Self { fonts, canvas: cv, live, classic, history, .. } = self;
+        let Self { fonts, canvas: cv, live, classic, history, gaming, .. } = self;
         cv.fill(th.bg);
         match design {
             Design::Classic => classic.draw(cv, fonts, th, live, t),
@@ -324,6 +367,7 @@ impl Dashboard {
             Design::History => history.draw(cv, fonts, th, live, t),
             Design::Cores => cores::draw(cv, fonts, th, live, t),
             Design::Clock => clock::draw(cv, fonts, th, live, t),
+            Design::Gaming => gaming.draw(cv, fonts, th, live, t),
         }
         cv.to_frame()
     }
@@ -403,6 +447,58 @@ fn fit_tail<'a>(fonts: &mut Fonts, face: usize, px: u16, text: &'a str, max_w: f
     s
 }
 
+/// `text` cut at its end to fit in `max_w` pixels, with an ellipsis where it was cut.
+fn fit_end(fonts: &mut Fonts, face: usize, px: u16, text: &str, max_w: f32) -> String {
+    if fonts.width(face, px, text, false) <= max_w {
+        return text.to_string();
+    }
+    let mut end = text.len();
+    while let Some((i, _)) = text[..end].char_indices().next_back() {
+        end = i;
+        let cut = format!("{}\u{2026}", text[..end].trim_end());
+        if fonts.width(face, px, &cut, false) <= max_w {
+            return cut;
+        }
+    }
+    String::new()
+}
+
+/// `text` broken at spaces into lines of at most `max_w` pixels.
+fn wrap(fonts: &mut Fonts, face: usize, px: u16, text: &str, max_w: f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if fonts.width(face, px, &format!("{line} {word}"), false) <= max_w => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines
+}
+
+/// A made-up game for previews, whose frame rate wanders with `t` (seconds). The settings
+/// window shows it in the Gaming design, as it measures no frame rate itself.
+pub fn demo_fps(t: f32) -> Fps {
+    let fps = 132.0 + 14.0 * (t / 3.1).sin() + 5.0 * (t * 1.7).sin();
+    // Now and then a stutter.
+    let hitch = if (t * 0.9).sin() > 0.97 { 2.6 } else { 1.0 };
+    Fps::Game(GameFps {
+        name: "Game preview".into(),
+        pid: 0,
+        fps,
+        avg: 134.0,
+        low_1: 96.0,
+        low_01: 71.0,
+        frame_ms: 1000.0 / fps,
+        worst_ms: 1000.0 / fps * hitch * 1.15,
+        refresh_hz: Some(165),
+        running_secs: 3_900 + t as u64,
+        api: Api::Dxgi,
+    })
+}
+
 /// 270-degree gauge opening at the bottom.
 #[allow(clippy::too_many_arguments)]
 fn gauge(cv: &mut Canvas, th: &Theme, cx: f32, cy: f32, r: f32, thickness: f32, percent: f32, color: Rgb) {
@@ -478,6 +574,7 @@ mod tests {
             net_up: Some(f64::from(i % 17) * 20_000.0),
             disk_used: Some((600 * GB, 1000 * GB)),
             uptime_secs: 90_000,
+            fps: demo_fps(i as f32 * 0.4),
             ..Snapshot::default()
         }
     }
@@ -491,6 +588,56 @@ mod tests {
             assert!(DESIGNS[..i].iter().all(|o| o.name != d.name && o.design != d.design), "{} twice", d.name);
         }
         assert_eq!(Design::default().name(), "classic");
+    }
+
+    #[test]
+    fn gaming_draws_every_fps_state() {
+        let Ok(fonts) = Fonts::system() else { return };
+        let t = LocalTime { year: 2026, month: 12, day_of_week: 1, day: 21, hour: 21, minute: 7, second: 0, millis: 0 };
+        let mut dash = Dashboard::new(fonts, Design::Gaming, Theme::default());
+        let long = GameFps {
+            name: "A Game With A Very Long Window Title That Cannot Fit (DirectX 12)".into(),
+            fps: 1234.0,
+            refresh_hz: None,
+            ..GameFps::default()
+        };
+        let states = [Fps::Off, Fps::Idle, Fps::Unavailable("FPS needs the Performance Log Users group".into()), Fps::Game(long)];
+        for fps in states {
+            for _ in 0..3 {
+                dash.update(&Snapshot { fps: fps.clone(), ..Snapshot::default() });
+            }
+            dash.settle();
+            let frame = dash.render(&t);
+            assert_eq!((frame.width, frame.height), (WIDTH, HEIGHT));
+        }
+    }
+
+    #[test]
+    fn gaming_shows_classic_while_no_game_is_in_front() {
+        let Ok(fonts) = Fonts::system() else { return };
+        let (crimson, ember) = (theme::by_name("crimson").unwrap(), theme::by_name("ember").unwrap());
+        let mut dash = Dashboard::new(fonts, Design::Gaming, crimson);
+        dash.set_classic_theme(ember);
+        let shown = |dash: &mut Dashboard, fps: Fps| {
+            dash.update(&Snapshot { fps, ..Snapshot::default() });
+            dash.shown()
+        };
+        assert_eq!(shown(&mut dash, Fps::Idle), (Design::Classic, ember));
+        assert_eq!(shown(&mut dash, demo_fps(1.0)), (Design::Gaming, crimson));
+        // It says why it cannot measure.
+        assert_eq!(shown(&mut dash, Fps::Unavailable("no access".into())), (Design::Gaming, crimson));
+        dash.set_design(Design::Focus);
+        assert_eq!(shown(&mut dash, Fps::Idle).0, Design::Focus);
+    }
+
+    #[test]
+    fn names_are_cut_to_fit() {
+        let Ok(mut fonts) = Fonts::system() else { return };
+        assert_eq!(fit_end(&mut fonts, UI, 16, "Doom", 200.0), "Doom");
+        let cut = fit_end(&mut fonts, UI, 16, "Microsoft Flight Simulator 2024", 120.0);
+        assert!(cut.ends_with('\u{2026}') && fonts.width(UI, 16, &cut, false) <= 120.0, "{cut}");
+        let lines = wrap(&mut fonts, UI, 12, "FPS needs the Performance Log Users group", 128.0);
+        assert!(lines.len() > 1 && lines.iter().all(|l| fonts.width(UI, 12, l, false) <= 128.0), "{lines:?}");
     }
 
     /// Draws every design from no readings, and from 0 to 64 threads. With

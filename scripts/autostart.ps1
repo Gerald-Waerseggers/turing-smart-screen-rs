@@ -69,6 +69,8 @@ if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
 Get-Process -Name "turing-screen-bg" -ErrorAction SilentlyContinue |
     Where-Object { $_.Path -eq $Exe } |
     ForEach-Object { $_.Kill(); $_.WaitForExit(5000) | Out-Null }
+# A dashboard stopped this way leaves the Gaming design's frame-rate trace session running.
+& (Join-Path $env:SystemRoot "System32\logman.exe") stop "turing-screen-fps" -ets *> $null
 # An open settings window holds its file too: ask it to close.
 Get-Process -Name "turing-screen-settings" -ErrorAction SilentlyContinue |
     Where-Object { $_.Path -eq $Gui } |

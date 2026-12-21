@@ -98,6 +98,17 @@ enum Cmd {
         #[arg(long)]
         watch: bool,
     },
+    /// Print the frame rate of the game in front on the main screen, as the Gaming design
+    /// shows it, and of every other program presenting frames. Needs administrator rights or
+    /// the Performance Log Users group.
+    Fps {
+        /// Also count the present events each program logs, by provider and event id.
+        #[arg(long)]
+        events: bool,
+        /// Stop after this many seconds (0 = at Ctrl+C).
+        #[arg(long, default_value_t = 0)]
+        seconds: u64,
+    },
     /// Diagnostic: send bitmaps of one size at random places until the panel fails.
     Stress {
         /// Bitmap size in pixels, WxH.
@@ -185,6 +196,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Cmd::Reset => tools::reset(port, &mut out),
         Cmd::Replug { install, uninstall, status } => replug_cmd(install, uninstall, status, &mut out),
         Cmd::Sensors { adl_dump, watch } => sensors(adl_dump, watch, &mut out),
+        Cmd::Fps { events, seconds } => fps(events, seconds, &mut out),
         Cmd::Stress { size, seconds, gap_ms, pause_ms } => {
             tools::stress(port, size, seconds, gap_ms, pause_ms, shutdown::quit_flag(), &mut out)
         }
@@ -204,7 +216,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 settle: Duration::from_secs_f64(settle_ms.clamp(0.0, 1000.0) / 1000.0),
                 max_rate,
             };
-            app::preview(&path, design, theme, simulate, fps, cfg, link, shutdown::quit_flag(), &mut out)
+            let classic_theme = file.theme_for(dashboard::Design::Classic);
+            app::preview(&path, design, theme, classic_theme, simulate, fps, cfg, link, shutdown::quit_flag(), &mut out)
         }
     }
 }
@@ -253,4 +266,68 @@ fn sensors(adl_dump: bool, watch: bool, out: tools::Out) -> Result<()> {
             return Ok(());
         }
     }
+}
+
+fn fps(events: bool, seconds: u64, out: tools::Out) -> Result<()> {
+    use turing_screen::sensors::fps::{Fps, TOOL_SESSION_NAME, Tracker};
+    // Its own session, so that a running dashboard keeps its own.
+    let mut tracker = Tracker::start(TOOL_SESSION_NAME, events).map_err(anyhow::Error::msg)?;
+    if events {
+        tracker.count_events();
+    }
+    let quit = shutdown::quit_flag();
+    let start = std::time::Instant::now();
+    while !quit.load(Ordering::Relaxed) {
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(100));
+            if quit.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+        }
+        match tracker.sample() {
+            Fps::Game(g) => out(&format!(
+                "Main screen: {} (pid {}, {}): {:.0} FPS, average {:.0}, 1% low {:.0}, 0.1% low {:.0}, {:.2} ms, slowest {:.2} ms, {} Hz screen, running {} s",
+                g.name,
+                g.pid,
+                g.api.label(),
+                g.fps,
+                g.avg,
+                g.low_1,
+                g.low_01,
+                g.frame_ms,
+                g.worst_ms,
+                g.refresh_hz.unwrap_or(0),
+                g.running_secs
+            )),
+            Fps::Idle => out("Main screen: no game in front (the screen shows Classic)"),
+            other => out(&format!("{other:?}")),
+        }
+        for f in tracker.in_front() {
+            let rate = match (f.fps, f.api) {
+                (Some(fps), Some(api)) => format!("{fps:.0} FPS, {}", api.label()),
+                _ => "no frames".to_string(),
+            };
+            out(&format!("  In front: {} (pid {}, {rate}): {}", f.name, f.pid, f.verdict.describe()));
+        }
+        for (pid, exe, fps, api) in tracker.rates() {
+            out(&format!("  {fps:7.1} FPS  {exe} (pid {pid}, {})", api.label()));
+        }
+        if events {
+            let mut by_pid: Vec<(u32, String, Vec<String>)> = Vec::new();
+            for (pid, exe, event, n) in tracker.take_counts() {
+                match by_pid.last_mut() {
+                    Some(last) if last.0 == pid => last.2.push(format!("{event} x{n}")),
+                    _ => by_pid.push((pid, exe, vec![format!("{event} x{n}")])),
+                }
+            }
+            for (pid, exe, list) in by_pid {
+                out(&format!("    {exe} ({pid}): {}", list.join(", ")));
+            }
+        }
+        out("");
+        if seconds > 0 && start.elapsed() >= Duration::from_secs(seconds) {
+            break;
+        }
+    }
+    Ok(())
 }

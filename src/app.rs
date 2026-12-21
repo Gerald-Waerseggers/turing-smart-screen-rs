@@ -7,6 +7,7 @@ use crate::diff::{self, DiffConfig};
 use crate::frame::Frame;
 use crate::link::{ExitAction, Link, LinkConfig, LinkStats};
 use crate::protocol::{self, Orientation, rgb565};
+use crate::sensors::fps::Fps;
 use crate::sensors::{Sensors, Snapshot, win};
 use crate::settings::{self, Field, Pinned, Settings};
 use crate::shutdown::{self, NamedLock};
@@ -116,6 +117,7 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
         bail!("the dashboard is laid out in portrait; use --orientation portrait or reverse-portrait");
     }
     let mut dash = Dashboard::new(Fonts::system()?, cur.design(), cur.theme());
+    dash.set_classic_theme(cur.theme_for(Design::Classic));
     let mut sensors = Sensors::new();
     let link_config = |cur: &Settings| LinkConfig {
         port: opts.port.clone(),
@@ -152,6 +154,7 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
     let mut window_frames = 0u64;
     let mut reported: Option<(bool, u64)> = None;
     let mut reported_replug: (u64, Option<String>) = (0, None);
+    let mut reported_fps: Option<String> = None;
     let mut last_check = Instant::now();
 
     let deadline = (opts.seconds > 0).then(|| Instant::now() + Duration::from_secs(opts.seconds));
@@ -177,13 +180,18 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
         }
         if let Some(link) = &link {
             if now >= next_sample {
+                sensors.measure_fps(dash.design() == Design::Gaming);
                 snap = sensors.sample();
+                report_fps(&snap.fps, &mut reported_fps, log);
                 dash.update(&snap);
                 next_sample = now + Duration::from_millis(cur.sample_ms.max(100));
             }
             dash.animate((now - last).as_secs_f32());
             link.submit(dash.render(&win::local_time()));
             window_frames += 1;
+        } else {
+            // Paused or asleep: nothing shows a frame rate.
+            sensors.measure_fps(false);
         }
         last = now;
 
@@ -216,7 +224,10 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
                             // A paused dashboard starts its next link with `cur`.
                             match (field, &link) {
                                 (Field::Design, _) => dash.set_design(cur.design()),
-                                (Field::Theme, _) => dash.set_theme(cur.theme()),
+                                (Field::Theme, _) => {
+                                    dash.set_theme(cur.theme());
+                                    dash.set_classic_theme(cur.theme_for(Design::Classic));
+                                }
                                 (Field::SampleMs, _) => next_sample = Instant::now(),
                                 (Field::Brightness, Some(l)) => l.set_brightness(cur.brightness),
                                 (Field::Orientation, Some(l)) => l.set_orientation(cur.orientation),
@@ -297,6 +308,27 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
         None => log(&format!("Stopped cleanly after {} writes.", st.writes)),
     }
     Ok(())
+}
+
+/// Logs each game the Gaming design shows, the switch to Classic when no game is in front, and
+/// why it cannot measure any. `last` keeps what was logged, so each is logged once.
+fn report_fps(fps: &Fps, last: &mut Option<String>, log: &mut dyn FnMut(&str)) {
+    let (key, line) = match fps {
+        Fps::Game(g) => {
+            (format!("pid {}", g.pid), format!("Gaming: {} is in front ({}, pid {}); showing its frame rate.", g.name, g.api.label(), g.pid))
+        }
+        Fps::Idle => ("idle".to_string(), "Gaming: no game in front; showing the Classic design.".to_string()),
+        Fps::Unavailable(why) => (why.clone(), format!("Gaming: no frame rate: {why}.")),
+        Fps::Off => {
+            // Another design: log afresh when Gaming is chosen again.
+            *last = None;
+            return;
+        }
+    };
+    if last.as_deref() != Some(key.as_str()) {
+        log(&line);
+        *last = Some(key);
+    }
 }
 
 /// What an exit action does to the screen, for the log.
@@ -511,6 +543,7 @@ pub fn preview(
     out_path: &Path,
     design: Design,
     theme: Theme,
+    classic_theme: Theme,
     seconds: u64,
     fps: u32,
     diff_cfg: DiffConfig,
@@ -519,7 +552,10 @@ pub fn preview(
     log: &mut dyn FnMut(&str),
 ) -> Result<()> {
     let mut dash = Dashboard::new(Fonts::system()?, design, theme);
-    let mut sensors = Sensors::new();
+    dash.set_classic_theme(classic_theme);
+    // Its own trace session, so that a running dashboard keeps its own.
+    let mut sensors = Sensors::new().with_fps_session(crate::sensors::fps::TOOL_SESSION_NAME);
+    sensors.measure_fps(design == Design::Gaming);
     thread::sleep(Duration::from_millis(600));
     dash.update(&sensors.sample());
     dash.settle();

@@ -66,6 +66,7 @@ dashboard if it starts at sign-in (see [Start at sign-in](#start-at-sign-in)).
 | `turing-screen reset` | Reboot the panel, which also unsticks it. |
 | `turing-screen replug` | Power-cycle the screen's USB port, like unplugging and replugging it. `--install`, `--status`, `--uninstall`: see below. |
 | `turing-screen sensors [--watch] [--adl-dump]` | Show the sensor readings. |
+| `turing-screen fps [--events]` | Show the frame rate the Gaming design shows, what is in front on the main screen and whether it counts as a game, and every program presenting frames; see [Gaming](#gaming-the-frame-rate). |
 | `turing-screen preview out.png [--design history] [--theme neon] [--simulate 30]` | Render the dashboard to a PNG and estimate the link load, no screen needed. |
 | `turing-screen stress --size 16x4` | Diagnostic: send bitmaps of one size until the panel locks up. |
 
@@ -122,6 +123,7 @@ The **Design** tab picks the layout, from live miniatures, and its color theme:
 | History | Graphs of the last minutes of CPU, GPU and network activity |
 | Cores | The load of every processor thread, with the GPU and memory |
 | Clock | A large clock and date, with small CPU, GPU and memory gauges |
+| Gaming | The frame rate of the game on the main screen, with its average and 1% and 0.1% lows, then the GPU, CPU and memory, and a frame-time graph. While no game is in front, the screen shows Classic; see [Gaming](#gaming-the-frame-rate) |
 
 Each design keeps its own theme: Ember (the original orange), Arctic, Phosphor, Neon, Crimson,
 Graphite or Paper, a light one. **Save picture...** writes the preview to a PNG at the screen's
@@ -141,7 +143,7 @@ Options given on the command line override the file and stay fixed while the das
 ignores it. The file is plain TOML, and every line is optional:
 
 ```toml
-design = "focus"           # classic, focus, history, cores or clock
+design = "focus"           # classic, focus, history, cores, clock or gaming
 brightness = 80
 orientation = "portrait"   # or "reverse-portrait"
 fps = 20
@@ -155,7 +157,7 @@ classic = "paper"
 ```
 
 The designs' own themes are Ember for Classic, Arctic for Focus, Phosphor for History, Neon for
-Cores and Graphite for Clock. `--theme` on the command line holds for every design, and a
+Cores, Graphite for Clock and Crimson for Gaming. `--theme` on the command line holds for every design, and a
 `theme = "..."` line from an older version counts as Classic's theme.
 
 ### Advanced tools
@@ -219,7 +221,56 @@ reboots, and the dashboard repaints it, which takes another 2.5 seconds. Add `--
 No administrator rights are needed. CPU and GPU load, clocks, VRAM, network and disk come from
 Windows performance counters. GPU temperature, clock, fan and board power come from AMD's
 display library (`atiadlxx.dll`). Windows does not expose CPU temperature without a kernel
-driver, so the CPU panel shows the busiest thread's load instead.
+driver, so the CPU panel shows the busiest thread's load instead. The Gaming design's frame
+rate needs one permission; see below.
+
+## Gaming: the frame rate
+
+The Gaming design measures frames the way PresentMon and the Xbox Game Bar do: from the
+*present* events that Windows' graphics stack writes to Event Tracing for Windows. Nothing is
+injected into the game, so anti-cheat has nothing to object to, and no overlay program has to
+run.
+
+* **What counts as a game.** A program in front on the main (primary) screen: the window at
+  its centre, or the foreground window if it is on the main screen. It must draw frames
+  non-stop, as games do: two seconds without a gap of a quarter second. Other programs draw
+  only when something changes. And it must fill the screen (full screen or borderless), or be
+  in the list of games Windows keeps for the Xbox Game Bar and Game Mode
+  (`HKCU\System\GameConfigStore`), so a game Windows knows counts in a window too. Windows'
+  desktop, lock screen, Game Bar and screenshot overlay never count, nor do video players such
+  as VLC. Browsers and Electron apps draw their windows from a second process, so they don't
+  either. The game's window title names it in the header, with how long it has been running.
+* **No game, Classic.** While no game is in front, the screen shows the Classic design, in the
+  theme chosen for Classic. A game stays the game while it is in front, through loading screens,
+  menus and cutscenes. It stops being the game once it has been out of the front for 3 seconds,
+  has drawn nothing for 10 seconds, or has closed. The Alt+Tab switcher or the Game Bar over it
+  for a moment doesn't count as out of the front. Each switch redraws most of the screen, which
+  takes about two seconds.
+* **Which events.** Direct3D 10, 11 and 12 (DXGI) and Direct3D 9 log one event per `Present`
+  call. Vulkan and OpenGL games log neither, so for them the graphics kernel's `Present` event
+  is counted. On this PC it came exactly once per frame, both for DXGI programs and for an
+  OpenGL test window.
+* **The numbers.** FPS covers the last second. AVG, 1% LOW and 0.1% LOW cover the last 30
+  seconds: a low is the average frame rate of the slowest 1% or 0.1% of frames, so stutters pull
+  it down. A gap of more than a second, such as a loading screen or the game in the background,
+  is a pause, not a frame. The gauge is full at the screen's refresh rate. In the frame-time
+  graph, each column is the slowest frame since the previous sensor reading, so a stutter shows
+  as a spike.
+* **The permission.** A trace session needs administrator rights or membership of the built-in
+  *Performance Log Users* group. The Game Bar's FPS widget adds you to that group when you
+  allow it. Otherwise run this once in a PowerShell opened as administrator, then sign out and
+  back in:
+
+  ```powershell
+  Add-LocalGroupMember -SID S-1-5-32-559 -Member $env:USERNAME
+  ```
+
+  Without it the design shows **NO ACCESS** and why.
+* **Only while chosen.** The trace session runs only while Gaming is the chosen design, Classic
+  standing in for it included. It stops when the dashboard stops or pauses, or the PC sleeps.
+  `turing-screen fps` prints the same numbers every second, what is in front on the main screen
+  and why it does or doesn't count as a game. `--events` also counts each program's present
+  events, to check a game the design doesn't pick up.
 
 ## Notes
 
@@ -248,7 +299,7 @@ driver, so the CPU panel shows the busiest thread's load instead.
 | `src/tools.rs` | The other tools, shared by the command line and the settings window |
 | `src/theme.rs` | The color themes |
 | `src/settings.rs` | The settings file, shared with the settings window |
-| `src/sensors/` | PDH, Win32 and AMD ADL bindings |
+| `src/sensors/` | PDH, Win32 and AMD ADL bindings, and the frame-rate trace (`fps.rs`, ETW) |
 | `src/shutdown.rs` | Clean exit on Ctrl+C, console close, logoff and shutdown; sleep and wake-up |
 | `src/bin/turing-screen-bg.rs` | The dashboard without a console window |
 | `src/bin/turing-screen-replug.rs` | The helper the replug task runs |

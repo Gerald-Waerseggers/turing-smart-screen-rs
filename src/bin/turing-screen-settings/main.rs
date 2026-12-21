@@ -19,11 +19,12 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use turing_screen::canvas::{Canvas, Fonts, Rgb};
-use turing_screen::dashboard::{DESIGNS, Dashboard, DesignInfo, HEIGHT, WIDTH};
+use turing_screen::dashboard::{self, DESIGNS, Dashboard, Design, DesignInfo, HEIGHT, WIDTH};
 use turing_screen::frame::Frame;
 use turing_screen::link::ExitAction;
 use turing_screen::protocol::Orientation;
 use turing_screen::replug;
+use turing_screen::sensors::fps::Fps;
 use turing_screen::sensors::{Sensors, Snapshot, win};
 use turing_screen::settings::{self, Settings};
 use turing_screen::theme::{THEMES, Theme};
@@ -119,6 +120,8 @@ struct App {
     tab: Tab,
     adv: Advanced,
     save_dialog: Option<Receiver<Option<PathBuf>>>,
+    /// When the window opened: the clock of the Gaming preview's made-up game.
+    opened: Instant,
 }
 
 impl App {
@@ -164,6 +167,7 @@ impl App {
             next_poll: Instant::now(),
             tab: Tab::Design,
             save_dialog: None,
+            opened: Instant::now(),
         })
     }
 
@@ -191,7 +195,12 @@ impl App {
     /// Feeds the newest sensor sample to the dashboard.
     fn take_sample(&mut self) {
         self.sample_ms.store(self.edit.sample_ms, Ordering::Relaxed);
-        if let Some(s) = self.snapshot.lock().unwrap().take() {
+        if let Some(mut s) = self.snapshot.lock().unwrap().take() {
+            // The window measures no frame rate (the dashboard does), so the Gaming preview
+            // shows a made-up game.
+            if s.fps == Fps::Off {
+                s.fps = dashboard::demo_fps(self.opened.elapsed().as_secs_f32());
+            }
             self.dash.update(&s);
             self.latest = Some(s);
         }
@@ -313,6 +322,14 @@ impl App {
         let current = self.edit.design();
         ui.add_space(6.0);
         ui.label(RichText::new(current.info().summary).color(ui.visuals().weak_text_color()));
+        if current == Design::Gaming {
+            note(
+                ui,
+                "The preview shows a made-up game. The screen shows this design while a game is in front \
+                 on your main screen (one that draws non-stop and fills the screen, or that Windows knows \
+                 as a game), and the Classic design in its own theme the rest of the time.",
+            );
+        }
 
         section(ui, &format!("Theme for {}", current.label()));
         let selected = self.edit.theme_for(current);

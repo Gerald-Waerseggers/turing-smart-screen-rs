@@ -1,12 +1,35 @@
 //! System metrics without administrator rights: PDH counters (CPU, GPU load, VRAM, network,
-//! disk), Win32 (memory, disk space, uptime) and AMD ADL (GPU temperature/clock/power/fan).
+//! disk), Win32 (memory, disk space, uptime), AMD ADL (GPU temperature/clock/power/fan) and,
+//! for the Gaming design, the frame rate of the game on the main screen ([`fps`]).
 
 pub mod adl;
+pub mod fps;
 pub mod pdh;
 pub mod win;
 
 use pdh::{Counter, Pdh};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// After Windows refuses the frame-rate trace, how long until it is asked again.
+const FPS_RETRY: Duration = Duration::from_secs(60);
+
+/// The frame-rate trace of [`Sensors::measure_fps`].
+enum FpsTrace {
+    Off,
+    On(fps::Tracker),
+    /// Windows refused it, for `reason`; asked again at `retry`.
+    Refused { reason: String, retry: Instant },
+}
+
+impl FpsTrace {
+    fn start(session: &str) -> Self {
+        match fps::Tracker::start(session, false) {
+            Ok(t) => Self::On(t),
+            Err(reason) => Self::Refused { reason, retry: Instant::now() + FPS_RETRY },
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
@@ -34,6 +57,8 @@ pub struct Snapshot {
     pub disk_write: Option<f64>,
     pub disk_used: Option<(u64, u64)>,
     pub uptime_secs: u64,
+    /// Frame rate of the game on the main screen, while [`Sensors::measure_fps`] is on.
+    pub fps: fps::Fps,
 }
 
 struct Counters {
@@ -57,6 +82,8 @@ pub struct Sensors {
     adl_apu: Option<adl::Adapter>,
     vram_total: Option<u64>,
     gpu_name: Option<String>,
+    fps: FpsTrace,
+    fps_session: &'static str,
 }
 
 impl Sensors {
@@ -97,7 +124,43 @@ impl Sensors {
 
         let largest = win::largest_gpu();
         let gpu_name = adl_gpu.as_ref().map(|a| a.name.clone()).or_else(|| largest.as_ref().map(|(_, n)| n.clone()));
-        Self { counters, adl, adl_gpu, adl_apu, vram_total: largest.map(|(b, _)| b), gpu_name }
+        Self {
+            counters,
+            adl,
+            adl_gpu,
+            adl_apu,
+            vram_total: largest.map(|(b, _)| b),
+            gpu_name,
+            fps: FpsTrace::Off,
+            fps_session: fps::SESSION_NAME,
+        }
+    }
+
+    /// Measures the frame rate in the trace session `name` rather than the dashboard's (see
+    /// [`fps::TOOL_SESSION_NAME`]).
+    pub fn with_fps_session(mut self, name: &'static str) -> Self {
+        self.fps_session = name;
+        self
+    }
+
+    /// Measures the frame rate of the game on the main screen while `on` (for the Gaming
+    /// design). Its trace session runs only then.
+    pub fn measure_fps(&mut self, on: bool) {
+        let start = on
+            && match &self.fps {
+                FpsTrace::Off => true,
+                // Stopped from outside: start it again.
+                FpsTrace::On(t) => !t.alive(),
+                FpsTrace::Refused { retry, .. } => Instant::now() >= *retry,
+            };
+        if start || !on {
+            // Dropping the tracker stops its session. It goes before a new one starts, which
+            // Windows can give the old session's handle.
+            self.fps = FpsTrace::Off;
+        }
+        if start {
+            self.fps = FpsTrace::start(self.fps_session);
+        }
     }
 
     pub fn adl(&self) -> Option<&adl::Adl> {
@@ -113,6 +176,11 @@ impl Sensors {
             uptime_secs: win::uptime_secs(),
             gpu_name: self.gpu_name.clone(),
             vram_total: self.vram_total,
+            fps: match &mut self.fps {
+                FpsTrace::Off => fps::Fps::Off,
+                FpsTrace::On(t) => t.sample(),
+                FpsTrace::Refused { reason, .. } => fps::Fps::Unavailable(reason.clone()),
+            },
             ..Snapshot::default()
         };
 
@@ -209,6 +277,36 @@ fn luid_of(instance: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Needs the right to trace (see `fps`); passes without checking anything otherwise.
+    #[test]
+    fn a_stopped_fps_trace_is_started_again() {
+        const NAME: &str = "turing-screen-fps-test";
+        let mut s = Sensors {
+            counters: None,
+            adl: None,
+            adl_gpu: None,
+            adl_apu: None,
+            vram_total: None,
+            gpu_name: None,
+            fps: FpsTrace::Off,
+            fps_session: NAME,
+        };
+        s.measure_fps(true);
+        if !matches!(&s.fps, FpsTrace::On(_)) {
+            return;
+        }
+        assert!(fps::stop_session(NAME));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(&s.fps, FpsTrace::On(t) if t.alive()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s.measure_fps(true);
+        assert!(matches!(&s.fps, FpsTrace::On(t) if t.alive()));
+        assert!(matches!(s.sample().fps, fps::Fps::Idle | fps::Fps::Game(_)));
+        s.measure_fps(false);
+        assert!(!fps::stop_session(NAME), "measure_fps(false) stops the session");
+    }
 
     #[test]
     fn gpu_load_uses_busiest_engine_of_discrete_adapter() {

@@ -41,23 +41,7 @@ impl Classic {
         stat_row(fonts, cv, th, 170.0, 298.0, 108.0, "BUSY", &busy);
         thread_bars(cv, th, 168, 122, 128, 92, &live.threads);
 
-        // GPU panel.
-        cv.rounded_rect(8.0, 236.0, 304.0, 116.0, 14.0, th.panel);
-        let title_w = fonts.draw(cv, BOLD, 15, 22.0, 260.0, "GPU", th.accent2, Align::Left, false);
-        if let Some(name) = &snap.gpu_name {
-            // Up to the TEMP label.
-            let x = 22.0 + title_w + 8.0;
-            let name = fit_tail(fonts, UI, 13, short_gpu_name(name), 122.0 - x);
-            fonts.draw(cv, UI, 13, x, 259.0, name, th.faint, Align::Left, false);
-        }
-        gauge(cv, th, 72.0, 308.0, 42.0, 9.0, live.gpu.value, th.accent2);
-        centered_value(fonts, cv, th, 72.0, 317.0, &format!("{:.0}", live.gpu.target), 26, "%", 13, th.text);
-        fonts.draw(cv, UI, 12, 72.0, 346.0, &ghz(snap.gpu_mhz), th.dim, Align::Center, true);
-        stat_cell(fonts, cv, th, 128.0, 284.0, "TEMP", &celsius(snap.gpu_temp));
-        stat_cell(fonts, cv, th, 216.0, 284.0, "POWER", &watts(snap.gpu_power));
-        fonts.draw(cv, UI, 12, 128.0, 318.0, "VRAM", th.dim, Align::Left, false);
-        fonts.draw(cv, UI, 14, 298.0, 318.0, &vram_text(snap), th.text, Align::Right, true);
-        bar(cv, th, 128, 326, 170, 7, live.vram.value, th.accent2);
+        gpu_panel(cv, fonts, th, live);
 
         // Memory and disk.
         cv.rounded_rect(8.0, 358.0, 304.0, 48.0, 14.0, th.panel);
@@ -74,6 +58,28 @@ impl Classic {
         fonts.draw(cv, UI, 14, 298.0, 430.0, &rate(snap.net_up), th.text, Align::Right, true);
         self.up.draw(cv, th, th.bg, 166, 436, 30, th.accent2);
     }
+}
+
+/// The GPU panel, below the top panel: load gauge, temperature, power and VRAM. Gaming has it
+/// too.
+pub(super) fn gpu_panel(cv: &mut Canvas, fonts: &mut Fonts, th: &Theme, live: &Live) {
+    let snap = &live.snap;
+    cv.rounded_rect(8.0, 236.0, 304.0, 116.0, 14.0, th.panel);
+    let title_w = fonts.draw(cv, BOLD, 15, 22.0, 260.0, "GPU", th.accent2, Align::Left, false);
+    if let Some(name) = &snap.gpu_name {
+        // Up to the TEMP label.
+        let x = 22.0 + title_w + 8.0;
+        let name = fit_tail(fonts, UI, 13, short_gpu_name(name), 122.0 - x);
+        fonts.draw(cv, UI, 13, x, 259.0, name, th.faint, Align::Left, false);
+    }
+    gauge(cv, th, 72.0, 308.0, 42.0, 9.0, live.gpu.value, th.accent2);
+    centered_value(fonts, cv, th, 72.0, 317.0, &format!("{:.0}", live.gpu.target), 26, "%", 13, th.text);
+    fonts.draw(cv, UI, 12, 72.0, 346.0, &ghz(snap.gpu_mhz), th.dim, Align::Center, true);
+    stat_cell(fonts, cv, th, 128.0, 284.0, "TEMP", &celsius(snap.gpu_temp));
+    stat_cell(fonts, cv, th, 216.0, 284.0, "POWER", &watts(snap.gpu_power));
+    fonts.draw(cv, UI, 12, 128.0, 318.0, "VRAM", th.dim, Align::Left, false);
+    fonts.draw(cv, UI, 14, 298.0, 318.0, &vram_text(snap), th.text, Align::Right, true);
+    bar(cv, th, 128, 326, 170, 7, live.vram.value, th.accent2);
 }
 
 /// One vertical bar per logical processor, each in its own 8-pixel column so the diff engine

@@ -918,6 +918,7 @@ impl Advanced {
                 if run(ui, busy, "Simulate").clicked() {
                     let t = self.tuning;
                     let (design, theme, fps, secs) = (edit.design(), edit.theme(), edit.fps, self.sim_seconds);
+                    let classic_theme = edit.theme_for(turing_screen::dashboard::Design::Classic);
                     let link = SimLink {
                         pace: Duration::from_secs_f64(t.gap_ms / 1000.0),
                         settle: Duration::from_secs_f64(t.settle_ms / 1000.0),
@@ -925,7 +926,7 @@ impl Advanced {
                     };
                     self.request("Simulate the link", false, true, move |stop, out| {
                         let png = std::env::temp_dir().join("turing-screen-simulation.png");
-                        app::preview(&png, design, theme, secs, fps, t.diff, link, stop, out)
+                        app::preview(&png, design, theme, classic_theme, secs, fps, t.diff, link, stop, out)
                     });
                 }
             }

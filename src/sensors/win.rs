@@ -50,10 +50,26 @@ unsafe extern "system" {
         data: *mut c_void,
         size: *mut u32,
     ) -> i32;
+    fn RegOpenKeyExW(key: isize, subkey: *const u16, options: u32, access: u32, result: *mut isize) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn RegEnumKeyExW(
+        key: isize,
+        index: u32,
+        name: *mut u16,
+        name_len: *mut u32,
+        reserved: *mut u32,
+        class: *mut u16,
+        class_len: *mut u32,
+        written: *mut i64,
+    ) -> i32;
+    fn RegCloseKey(key: isize) -> i32;
 }
 
+const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
 const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+const KEY_READ: u32 = 0x0002_0019;
 const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
 const RRF_RT_ANY: u32 = 0x0000_FFFF;
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -112,17 +128,64 @@ fn reg_u64(subkey: &str, value: &str) -> Option<u64> {
 
 /// A REG_SZ value under `HKEY_LOCAL_MACHINE`.
 pub fn reg_string(subkey: &str, value: &str) -> Option<String> {
+    string_value(HKEY_LOCAL_MACHINE, subkey, value)
+}
+
+/// A REG_SZ value of `subkey` under the open key `key`, of up to 1,023 characters.
+fn string_value(key: isize, subkey: &str, value: &str) -> Option<String> {
     let (sk, v) = (wide(subkey), wide(value));
-    let mut data = [0u16; 256];
+    let mut data = vec![0u16; 1024];
     let mut size = (data.len() * 2) as u32;
-    let rc = unsafe {
-        RegGetValueW(HKEY_LOCAL_MACHINE, sk.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), data.as_mut_ptr().cast(), &mut size)
-    };
+    // SAFETY: `data` holds `size` bytes.
+    let rc = unsafe { RegGetValueW(key, sk.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), data.as_mut_ptr().cast(), &mut size) };
     if rc != 0 {
         return None;
     }
     let len = data.iter().position(|&c| c == 0).unwrap_or(data.len());
     Some(String::from_utf16_lossy(&data[..len]))
+}
+
+/// A REG_DWORD value of `subkey` under the open key `key`.
+fn dword_value(key: isize, subkey: &str, value: &str) -> Option<u32> {
+    let (sk, v) = (wide(subkey), wide(value));
+    let mut data = 0u32;
+    let mut size = 4u32;
+    // SAFETY: `data` holds `size` bytes.
+    let rc = unsafe { RegGetValueW(key, sk.as_ptr(), v.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&raw mut data).cast(), &mut size) };
+    (rc == 0).then_some(data)
+}
+
+/// The programs Windows knows as games: the paths that its game list, which the Xbox Game Bar
+/// and Game Mode use, has matched to a game the user ran (`HKCU\System\GameConfigStore\Children`,
+/// `MatchedExeFullPath`). The list is not documented, so it may be empty.
+pub fn known_game_paths() -> Vec<String> {
+    let path = wide(r"System\GameConfigStore\Children");
+    let mut key = 0isize;
+    // SAFETY: plain registry reads; the key is closed below.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for index in 0.. {
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        let null = std::ptr::null_mut();
+        // SAFETY: `name` holds `len` characters; the other outputs are not wanted.
+        if unsafe { RegEnumKeyExW(key, index, name.as_mut_ptr(), &mut len, null, null.cast(), null, std::ptr::null_mut()) } != 0 {
+            break;
+        }
+        let child = String::from_utf16_lossy(&name[..len as usize]);
+        // The matched games have Type 1; entries of any other type are left out.
+        if dword_value(key, &child, "Type").is_some_and(|t| t != 1) {
+            continue;
+        }
+        if let Some(exe) = string_value(key, &child, "MatchedExeFullPath").filter(|p| !p.is_empty()) {
+            out.push(exe);
+        }
+    }
+    // SAFETY: opened above.
+    unsafe { RegCloseKey(key) };
+    out
 }
 
 /// Display adapter with the most dedicated memory: `(bytes, name)`.
