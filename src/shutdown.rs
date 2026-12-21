@@ -1,8 +1,11 @@
-//! Graceful shutdown on Windows.
+//! Graceful shutdown and sleep on Windows.
 //!
 //! A bitmap transfer cut short leaves the panel treating every later byte as pixels. So on
 //! Ctrl+C, a closed console window, logoff or shutdown, the program stops rendering, lets the
-//! link finish its current write and turns the backlight off before Windows ends the process.
+//! link finish its current bitmap and applies the exit action (the backlight off, by default)
+//! before Windows ends the process. The panel runs on USB power, which stays on while the PC
+//! sleeps, so before a sleep the dashboard does the same and lets go of the screen, and takes
+//! it back once the PC has woken up.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,9 +13,15 @@ use std::time::{Duration, Instant};
 
 static QUIT: AtomicBool = AtomicBool::new(false);
 static DONE: AtomicBool = AtomicBool::new(false);
+/// Set from the moment the PC starts going to sleep until it has woken up.
+static ASLEEP: AtomicBool = AtomicBool::new(false);
+/// Set once the dashboard has let go of the screen for the sleep.
+static DARK: AtomicBool = AtomicBool::new(false);
 
 /// Windows allows 5 s for close, logoff and shutdown handlers; keep a margin.
 const GRACE: Duration = Duration::from_millis(4500);
+/// Windows allows about 2 s to get ready for sleep; keep a margin.
+const SLEEP_GRACE: Duration = Duration::from_millis(1800);
 
 /// Set when the program should stop.
 pub fn quit_flag() -> &'static AtomicBool {
@@ -29,8 +38,39 @@ pub fn mark_done() {
 }
 
 pub fn wait_done(timeout: Duration) -> bool {
+    wait_for(&DONE, timeout)
+}
+
+/// Whether the PC is going to sleep, or has not said yet that it woke up. Only programs that
+/// run [`run_session_listener`] hear about sleep.
+pub fn sleeping() -> bool {
+    ASLEEP.load(Ordering::SeqCst)
+}
+
+/// Call once the screen has been let go of for the sleep: Windows waits for this, briefly.
+pub fn ready_for_sleep() {
+    DARK.store(true, Ordering::SeqCst);
+}
+
+/// Marks the PC awake again.
+pub fn woke_up() {
+    ASLEEP.store(false, Ordering::SeqCst);
+}
+
+/// The PC is about to sleep: tells the dashboard, then waits (briefly) until it has let go of
+/// the screen. Returns whether it did in time.
+pub(crate) fn prepare_for_sleep() -> bool {
+    // It may come twice: broadcast, and through the registration in `run_session_listener`.
+    if !ASLEEP.load(Ordering::SeqCst) {
+        DARK.store(false, Ordering::SeqCst);
+        ASLEEP.store(true, Ordering::SeqCst);
+    }
+    wait_for(&DARK, SLEEP_GRACE)
+}
+
+fn wait_for(flag: &AtomicBool, timeout: Duration) -> bool {
     let start = Instant::now();
-    while !DONE.load(Ordering::SeqCst) {
+    while !flag.load(Ordering::SeqCst) {
         if start.elapsed() >= timeout {
             return false;
         }
@@ -98,6 +138,7 @@ unsafe extern "system" {
     fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
     fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn RegisterSuspendResumeNotification(recipient: isize, flags: u32) -> isize;
 }
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -106,6 +147,11 @@ const SYNCHRONIZE: u32 = 0x0010_0000;
 const CTRL_CLOSE_EVENT: u32 = 2;
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ENDSESSION: u32 = 0x0016;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMSUSPEND: usize = 0x0004;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -178,12 +224,24 @@ unsafe extern "system" fn session_wnd_proc(hwnd: isize, msg: u32, wparam: usize,
             }
             0
         }
+        WM_POWERBROADCAST => {
+            match wparam {
+                PBT_APMSUSPEND => {
+                    prepare_for_sleep();
+                }
+                // The second comes only when a person woke the PC.
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => woke_up(),
+                _ => {}
+            }
+            1
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
-/// For a program without a console: runs a hidden window that receives logoff/shutdown
-/// notifications. Blocks until [`mark_done`] has been called.
+/// Runs a hidden window that receives logoff, shutdown, sleep and wake-up notifications.
+/// Blocks until [`mark_done`] has been called. A console program needs it too: sleep comes to
+/// windows only, and once a console program has loaded user32, so do logoff and shutdown.
 pub fn run_session_listener() {
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
@@ -207,6 +265,9 @@ pub fn run_session_listener() {
             wait_done(Duration::MAX);
             return;
         }
+        // Sleep and wake-up are broadcast to top-level windows; registering also covers PCs
+        // with modern standby.
+        RegisterSuspendResumeNotification(hwnd, DEVICE_NOTIFY_WINDOW_HANDLE);
         SetTimer(hwnd, 1, 250, std::ptr::null());
         let mut msg: Msg = std::mem::zeroed();
         while !DONE.load(Ordering::SeqCst) && GetMessageW(&mut msg, 0, 0, 0) > 0 {

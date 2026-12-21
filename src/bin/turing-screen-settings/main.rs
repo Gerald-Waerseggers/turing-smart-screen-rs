@@ -361,7 +361,8 @@ impl App {
 
         section(ui, "Behavior");
         egui::Grid::new("behavior").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-            ui.label("On exit");
+            ui.label("On exit and sleep")
+                .on_hover_text("What the screen does when the dashboard stops, and when the PC sleeps or shuts down");
             egui::ComboBox::from_id_salt("on-exit")
                 .width(200.0)
                 .selected_text(exit_label(e.on_exit))

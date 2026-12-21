@@ -165,6 +165,8 @@ fn dispatch(cli: Cli) -> Result<()> {
             if !shutdown::single_instance(app::DASHBOARD_LOCK) {
                 bail!("another turing-screen dashboard is already running");
             }
+            // Hears sleep and wake-up, which only windows get, and shutdown.
+            std::thread::spawn(shutdown::run_session_listener);
             app::run_dashboard(&args.options(cli.port.clone()), shutdown::quit_flag(), &mut out)
         }
         Cmd::List => tools::list(&mut out),

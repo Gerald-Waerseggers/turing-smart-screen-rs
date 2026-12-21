@@ -292,7 +292,7 @@ impl Link {
         false
     }
 
-    /// Finishes the write in progress, applies the exit action and stops. Returns the final
+    /// Finishes the bitmap in progress, applies the exit action and stops. Returns the final
     /// statistics.
     pub fn stop(mut self) -> LinkStats {
         self.shutdown();
@@ -331,11 +331,16 @@ fn transmit(
     history: &mut std::collections::VecDeque<WriteRecord>,
     epoch: Instant,
     total_writes: u64,
+    stopping: &dyn Fn() -> bool,
 ) -> (anyhow::Result<()>, u64, u64) {
     let mut buf = Vec::with_capacity(4096);
     let mut bytes = 0u64;
     let start = s.writes();
-    for r in rects {
+    for (i, r) in rects.iter().enumerate() {
+        // The link is stopping: what was sent is whole bitmaps, and the rest no longer matters.
+        if i > 0 && stopping() {
+            break;
+        }
         buf.clear();
         frame.write_rect_le(*r, &mut buf);
         let at = epoch.elapsed();
@@ -521,7 +526,9 @@ fn worker(shared: &Shared, cfg: &LinkConfig) {
             Ok(()) => {
                 (send_brightness, send_orientation) = (false, false);
                 let commands = s.writes() - before;
-                let (result, bytes, writes) = transmit(s, &frame, &rects, &mut history, epoch, total + commands);
+                let stopping = || shared.state.lock().unwrap().quit;
+                let (result, bytes, writes) =
+                    transmit(s, &frame, &rects, &mut history, epoch, total + commands, &stopping);
                 (result, bytes, writes + commands)
             }
             Err(e) => (Err(e), 0, s.writes() - before),

@@ -53,8 +53,8 @@ pub struct RunArgs {
     /// Sensor sampling period in milliseconds [default: settings file, else 500].
     #[arg(long, value_parser = clap::value_parser!(u64).range(100..=10_000))]
     pub sample_ms: Option<u64>,
-    /// What to do with the backlight when the dashboard stops: keep, dim or off
-    /// [default: settings file, else dim].
+    /// What to do with the backlight when the dashboard stops or the PC sleeps: keep, dim or
+    /// off [default: settings file, else dim].
     #[arg(long, value_enum)]
     pub on_exit: Option<ExitAction>,
     /// Do not power-cycle the panel's USB port when it locks up (see `turing-screen replug`).

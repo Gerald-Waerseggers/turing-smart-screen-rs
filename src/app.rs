@@ -25,6 +25,12 @@ pub const DASHBOARD_LOCK: &str = "turing-screen-dashboard";
 pub const PAUSE_LOCK: &str = "turing-screen-pause";
 /// Held by the dashboard while it has let go of the screen for [`PAUSE_LOCK`].
 pub const PAUSED_LOCK: &str = "turing-screen-paused";
+/// After the PC wakes up, the panel gets this long to come back on USB before the dashboard
+/// connects again.
+const AFTER_WAKE: Duration = Duration::from_secs(2);
+/// Windows says when the PC has woken up. Should that never come, the dashboard takes the
+/// screen back this long after letting go of it: while it runs, the PC is awake.
+const WAKE_FALLBACK: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct RunOptions {
@@ -126,6 +132,10 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
     // `None` while another program has the screen (see PAUSE_LOCK); `paused` tells it so.
     let mut link = Some(Link::start(link_config(&cur)));
     let mut paused: Option<NamedLock> = None;
+    // While the PC sleeps (see `shutdown::sleeping`): since when the screen is let go of, and
+    // when to take it back after waking up.
+    let mut asleep_since: Option<Instant> = None;
+    let mut wake_at: Option<Instant> = None;
     log(&format!(
         "Dashboard running at {} fps (sensors every {} ms, {} design, {} theme). Press Ctrl+C to stop.",
         cur.fps,
@@ -147,6 +157,24 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
     let deadline = (opts.seconds > 0).then(|| Instant::now() + Duration::from_secs(opts.seconds));
     while !quit.load(Ordering::Relaxed) && deadline.is_none_or(|d| Instant::now() < d) {
         let now = Instant::now();
+        // Before the PC sleeps, let go of the screen at once: Windows waits about 2 s for that.
+        if shutdown::sleeping() {
+            if asleep_since.is_none() {
+                asleep_since = Some(now);
+                wake_at = None;
+                if let Some(l) = link.take() {
+                    let st = l.stop();
+                    let what = if st.connected { exit_effect(cur.on_exit) } else { "the screen was not connected" };
+                    log(&format!("The PC is going to sleep; {what}."));
+                }
+                shutdown::ready_for_sleep();
+            } else if asleep_since.is_some_and(|t| t.elapsed() >= WAKE_FALLBACK) {
+                shutdown::woke_up();
+            }
+        } else if asleep_since.take().is_some() {
+            log("The PC woke up.");
+            wake_at = Some(now + AFTER_WAKE);
+        }
         if let Some(link) = &link {
             if now >= next_sample {
                 snap = sensors.sample();
@@ -161,23 +189,22 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
 
         if last_check.elapsed() >= Duration::from_millis(500) {
             last_check = Instant::now();
-            if opts.pausable {
-                let wanted = shutdown::instance_running(PAUSE_LOCK);
-                if wanted && let Some(l) = link.take() {
-                    log("Another program needs the screen; letting go of it.");
-                    // Leave the screen as it is for that program.
-                    l.set_on_exit(ExitAction::Keep);
-                    l.stop();
-                    paused = NamedLock::hold(PAUSED_LOCK);
-                    log("Paused.");
-                } else if !wanted && link.is_none() {
-                    paused = None;
-                    link = Some(Link::start(link_config(&cur)));
-                    (reported, reported_replug) = (None, (0, None));
-                    (window_stats, window_start, window_frames) = (LinkStats::default(), Instant::now(), 0);
-                    next_sample = Instant::now();
-                    log("Resumed.");
-                }
+            let wanted = opts.pausable && shutdown::instance_running(PAUSE_LOCK);
+            let awake = asleep_since.is_none() && wake_at.is_none_or(|t| Instant::now() >= t);
+            if wanted && let Some(l) = link.take() {
+                log("Another program needs the screen; letting go of it.");
+                // Leave the screen as it is for that program.
+                l.set_on_exit(ExitAction::Keep);
+                l.stop();
+                paused = NamedLock::hold(PAUSED_LOCK);
+                log("Paused.");
+            } else if !wanted && awake && link.is_none() {
+                paused = None;
+                link = Some(Link::start(link_config(&cur)));
+                (reported, reported_replug) = (None, (0, None));
+                (window_stats, window_start, window_frames) = (LinkStats::default(), Instant::now(), 0);
+                next_sample = Instant::now();
+                log(if wake_at.take().is_some() { "Taking the screen back." } else { "Resumed." });
             }
             if let Some((watch, pinned)) = follow.as_mut()
                 && watch.changed()
@@ -255,8 +282,7 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
     }
     log("Stopping...");
     let Some(link) = link else {
-        drop(paused);
-        log("Stopped while paused.");
+        log(if paused.is_some() { "Stopped while paused." } else { "Stopped." });
         return Ok(());
     };
     let st = link.stop();
@@ -271,6 +297,15 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
         None => log(&format!("Stopped cleanly after {} writes.", st.writes)),
     }
     Ok(())
+}
+
+/// What an exit action does to the screen, for the log.
+fn exit_effect(action: ExitAction) -> &'static str {
+    match action {
+        ExitAction::Keep => "leaving the last picture lit",
+        ExitAction::Dim => "turning the backlight off",
+        ExitAction::Off => "sending the screen-off command",
+    }
 }
 
 /// Load, temperatures and power from the latest sensor sample.
@@ -572,4 +607,60 @@ pub fn preview(
         diff_cfg.min_pixels,
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// Waits up to `timeout` for a log line that starts with `start`.
+    fn wait_for_line(lines: &Mutex<Vec<String>>, start: &str, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        while Instant::now() < end {
+            if lines.lock().unwrap().iter().any(|l| l.starts_with(start)) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn lets_go_of_the_screen_while_the_pc_sleeps() {
+        // A port that does not exist: the link keeps retrying, which is enough here.
+        let opts = RunOptions { port: Some("COM250".into()), pausable: false, ..RunOptions::default() };
+        let quit = Arc::new(AtomicBool::new(false));
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (q, l) = (Arc::clone(&quit), Arc::clone(&lines));
+        let worker = thread::spawn(move || {
+            let mut log = |m: &str| l.lock().unwrap().push(m.to_string());
+            run_dashboard(&opts, &q, &mut log)
+        });
+        if !wait_for_line(&lines, "Dashboard running", Duration::from_secs(10)) {
+            // No system fonts (or a similar start-up failure): nothing to test here.
+            quit.store(true, Ordering::SeqCst);
+            let _ = worker.join();
+            return;
+        }
+
+        let started = Instant::now();
+        assert!(shutdown::prepare_for_sleep(), "the dashboard did not let go of the screen in time");
+        assert!(started.elapsed() < Duration::from_millis(500), "letting go took {:?}", started.elapsed());
+        assert!(wait_for_line(&lines, "The PC is going to sleep", Duration::from_secs(1)));
+        // Asleep: the screen stays let go of.
+        thread::sleep(Duration::from_millis(700));
+        assert!(!lines.lock().unwrap().iter().any(|l| l.starts_with("Taking the screen back")));
+
+        shutdown::woke_up();
+        assert!(wait_for_line(&lines, "The PC woke up.", Duration::from_secs(1)));
+        let woke = Instant::now();
+        assert!(wait_for_line(&lines, "Taking the screen back.", Duration::from_secs(4)));
+        assert!(woke.elapsed() >= AFTER_WAKE - Duration::from_millis(150), "took the screen back after {:?}", woke.elapsed());
+
+        quit.store(true, Ordering::SeqCst);
+        worker.join().unwrap().unwrap();
+        let log = lines.lock().unwrap();
+        assert!(log.iter().any(|l| l.starts_with("Stopped")), "{log:#?}");
+    }
 }

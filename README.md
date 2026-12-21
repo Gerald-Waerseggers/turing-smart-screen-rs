@@ -76,7 +76,9 @@ The screen is found by its USB ID; add `--port COM3` to choose a port. The setti
 
 `turing-screen-bg.exe` is the dashboard without a console window. It takes the same options as
 `run` and logs to `turing-screen-bg.log` next to itself. On sign-out or shutdown it finishes the
-current transfer and turns the backlight off. To start it whenever you sign in:
+bitmap in flight and turns the backlight off. It does the same before the PC sleeps (the panel
+runs on USB power, which stays on during sleep), and draws again a few seconds after the PC
+wakes up. To start it whenever you sign in:
 
 ```powershell
 pwsh -File scripts\autostart.ps1
@@ -223,8 +225,8 @@ driver, so the CPU panel shows the busiest thread's load instead.
 
 * **Brightness.** The vendor's config used 100 %. The upstream project warns that the 3.5"
   panel can get hot at full brightness, so consider `--brightness 50` to 70.
-* **On exit** the dashboard dims the backlight to 0 (`--on-exit dim`). `--on-exit keep` leaves
-  the last frame lit. `--on-exit off` and `turing-screen off` send SCREEN_OFF. The test unit
+* **On exit**, and while the PC sleeps, the dashboard dims the backlight to 0 (`--on-exit dim`).
+  `--on-exit keep` leaves the last frame lit. `--on-exit off` and `turing-screen off` send SCREEN_OFF. The test unit
   once stopped answering on USB right after it, probably one of the random lock-ups (hazard 3
   in [docs/PROTOCOL.md](docs/PROTOCOL.md)).
 * **Freezes** are recovered automatically once `turing-screen replug --install` has run; see
@@ -247,7 +249,7 @@ driver, so the CPU panel shows the busiest thread's load instead.
 | `src/theme.rs` | The color themes |
 | `src/settings.rs` | The settings file, shared with the settings window |
 | `src/sensors/` | PDH, Win32 and AMD ADL bindings |
-| `src/shutdown.rs` | Clean exit on Ctrl+C, console close, logoff and shutdown |
+| `src/shutdown.rs` | Clean exit on Ctrl+C, console close, logoff and shutdown; sleep and wake-up |
 | `src/bin/turing-screen-bg.rs` | The dashboard without a console window |
 | `src/bin/turing-screen-replug.rs` | The helper the replug task runs |
 | `src/bin/turing-screen-settings/` | The settings window (egui): `main.rs` the Design and Screen tabs with the live preview, `advanced.rs` the Advanced tab, `dialog.rs` the Windows file dialogs |
