@@ -63,14 +63,13 @@ enum Cmd {
         #[arg(value_parser = clap::value_parser!(u8).range(0..=100))]
         percent: u8,
     },
-    /// Turn the backlight on.
+    /// Turn the screen on.
     On,
-    /// Turn the backlight off (SCREEN_OFF). On the test unit the panel then stopped answering
-    /// on USB until replugged; `brightness 0` is the safe alternative.
+    /// Turn the screen off.
     Off,
     /// Firmware clear to white.
     Clear,
-    /// Firmware fill to black (the vendor marks it untested).
+    /// Firmware fill to black.
     Black,
     /// Reboot the panel. Also recovers it when it is stuck mid-transfer.
     Reset,

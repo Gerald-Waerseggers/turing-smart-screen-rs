@@ -57,7 +57,7 @@ const HOLD: i64 = 10 * SECOND;
 const KNOWN_GAMES_EVERY: Duration = Duration::from_secs(30);
 /// Programs that can fill the screen and draw non-stop without being games: Windows' desktop
 /// and Task View, lock screen, Xbox Game Bar and screenshot overlay, and video players.
-const NOT_GAMES: [&str; 13] = [
+const NOT_GAMES: [&str; 14] = [
     "explorer",
     "LockApp",
     "GameBar",
@@ -71,6 +71,7 @@ const NOT_GAMES: [&str; 13] = [
     "wmplayer",
     "Video.UI",
     "Microsoft.Media.Player",
+    "fladder",
 ];
 /// Pixels a full-screen window may fall short of its monitor by. This program is not DPI aware,
 /// so Windows scales both rectangles to it, and they can round apart.

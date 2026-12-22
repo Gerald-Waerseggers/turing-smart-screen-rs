@@ -2,8 +2,8 @@
 //!
 //! Takes the same options as `turing-screen run`. Logs to `turing-screen-bg.log` next to the
 //! executable. On logoff or shutdown it finishes the bitmap in flight and applies the exit
-//! action (the backlight off, by default). It does the same before the PC sleeps, and draws
-//! again after the PC wakes up.
+//! action (the screen off, by default). It does the same before the PC sleeps, and draws again
+//! once somebody is back at the PC.
 
 #![windows_subsystem = "windows"]
 

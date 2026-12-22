@@ -22,6 +22,7 @@ use turing_screen::replug;
 use turing_screen::sensors::{Snapshot, win};
 use turing_screen::settings::Settings;
 use turing_screen::shutdown::{self, NamedLock};
+use turing_screen::signalrgb;
 use turing_screen::tools;
 
 /// Whether the dashboard runs, and whether it has let go of the screen for this window.
@@ -292,6 +293,8 @@ pub struct Advanced {
     task_installed: Option<bool>,
     next_task_check: Instant,
     task_check: Option<Receiver<bool>>,
+    signalrgb_running: bool,
+    next_signalrgb_check: Instant,
 
     // Diagnostics.
     bench_full: bool,
@@ -335,6 +338,8 @@ impl Advanced {
             task_installed: None,
             next_task_check: Instant::now(),
             task_check: None,
+            signalrgb_running: false,
+            next_signalrgb_check: Instant::now(),
             bench_full: false,
             demo_fps: 30,
             demo_seconds: 60,
@@ -630,18 +635,13 @@ impl Advanced {
             ui.horizontal(|ui| {
                 if run(ui, busy, "Turn on").clicked() {
                     let port = self.port.clone();
-                    self.request("Turn the backlight on", true, false, move |_, _| Screen::open(port.as_deref())?.screen_on());
+                    self.request("Turn the screen on", true, false, move |_, _| Screen::open(port.as_deref())?.screen_on());
                 }
-                let off = run(ui, busy, "Turn off").on_hover_text(
-                    "The firmware's screen-off command. On the test unit the screen then stopped answering \
-                     until it was replugged; brightness 0 is the safe way to darken it.",
-                );
-                if off.clicked() {
+                if run(ui, busy, "Turn off").clicked() {
                     let port = self.port.clone();
                     self.request("Turn the screen off", true, false, move |_, _| Screen::open(port.as_deref())?.screen_off());
                 }
             });
-            note(ui, "Turning off with the firmware's command can leave the screen unresponsive until a replug; brightness 0 is the safe way to darken it.");
         });
 
         card(ui, "Color", |ui| {
@@ -767,6 +767,21 @@ impl Advanced {
             self.task_check = Some(rx);
             self.next_task_check = Instant::now() + Duration::from_secs(5);
             self.ctx.request_repaint_after(Duration::from_secs(5));
+        }
+        if Instant::now() >= self.next_signalrgb_check {
+            // A process snapshot: quick enough for the UI thread.
+            self.signalrgb_running = signalrgb::running();
+            self.next_signalrgb_check = Instant::now() + Duration::from_secs(2);
+            self.ctx.request_repaint_after(Duration::from_secs(2));
+        }
+        if self.signalrgb_running {
+            card(ui, "SignalRGB", |ui| {
+                ui.horizontal(|ui| {
+                    status_dot(ui, Color32::from_rgb(220, 72, 60));
+                    ui.label("Freezes the screen");
+                });
+                note(ui, signalrgb::ADVICE);
+            });
         }
         card(ui, "Replug", |ui| {
             tool_row(

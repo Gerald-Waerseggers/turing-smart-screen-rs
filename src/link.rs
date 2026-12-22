@@ -10,26 +10,30 @@
 //! USB packet to itself and the pixels start in the next one. The firmware ignores a command
 //! that starts mid-packet and does not draw pixels that share the header's packet (see
 //! `docs/PROTOCOL.md`), so updates are never batched into one write.
+//!
+//! The panel obeys no command until the bitmap it is receiving is complete, and a full frame
+//! takes 2.4 s. Large rectangles therefore go out in strips, so that the link can turn the
+//! screen off within a quarter of a second whenever the PC sleeps or shuts down.
 
-use crate::device::{self, Screen};
+use crate::device::{self, STRIP_BYTES, Screen};
 use crate::replug;
 use crate::diff::{self, DiffConfig};
 use crate::frame::{Frame, Rect};
 use crate::protocol::Orientation;
+use anyhow::Context as _;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// What to do with the backlight when the link stops.
+/// What to do with the screen when the link stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExitAction {
     /// Leave the last frame lit.
     Keep,
-    /// Brightness 0 (the next start sets it again).
-    Dim,
-    /// SCREEN_OFF, as the vendor app does. On the test unit the panel stopped answering on USB
-    /// after this until it was replugged.
+    /// Turn it off (see [`Screen::turn_off`]). Settings from before call this `dim` too.
+    #[serde(alias = "dim")]
+    #[value(alias = "dim")]
     Off,
 }
 
@@ -53,6 +57,10 @@ pub struct LinkConfig {
     /// Power-cycle the panel's USB port when it locks up, if this process may (see
     /// [`crate::replug`]).
     pub replug: bool,
+    /// Checked ten times a second. Once it returns true the link stops and applies the exit
+    /// action by itself: a power event leaves little time, and the rest of the program may be
+    /// busy.
+    pub lights_out: Option<fn() -> bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -77,6 +85,9 @@ pub struct LinkStats {
     pub replugs: u64,
     /// What the last software replug did, or why there was none.
     pub replug_note: Option<String>,
+    /// Set when the link stopped with [`ExitAction::Off`]: when the screen went off, or why it
+    /// could not be turned off.
+    pub turned_off: Option<Result<Instant, String>>,
 }
 
 /// One write call, kept for diagnosing a panel that stops responding.
@@ -100,6 +111,10 @@ const AFTER_REPLUG_TRIES: u32 = 4;
 const AFTER_REPLUG_RETRY: Duration = Duration::from_millis(1500);
 /// Wait before trying again when software replug is not available.
 const NO_REPLUG_RECHECK: Duration = Duration::from_secs(300);
+/// How long [`turn_off`] waits for a panel that is coming back on USB.
+const TURN_OFF_WAIT: Duration = Duration::from_secs(1);
+/// How often [`LinkConfig::lights_out`] is checked while there is nothing to send.
+const LIGHTS_OUT_POLL: Duration = Duration::from_millis(100);
 
 /// Wait before the next software replug after `n` replugs without a successful update in
 /// between: a panel that locks up again at once is not replugged in a tight loop.
@@ -274,6 +289,11 @@ impl Link {
         self.shared.wake.notify_one();
     }
 
+    /// Whether the link has stopped by itself (see [`LinkConfig::lights_out`]).
+    pub fn is_finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     /// True when nothing is pending or being written.
     pub fn is_idle(&self) -> bool {
         let st = self.shared.state.lock().unwrap();
@@ -320,6 +340,49 @@ fn connect(cfg: &LinkConfig, hello: bool) -> anyhow::Result<Screen> {
     screen.set_settle(cfg.settle);
     screen.initialize(cfg.brightness, cfg.orientation, hello)?;
     Ok(screen)
+}
+
+/// Turns the panel dark: through `screen`, or by opening `port` just for that when there is no
+/// connection or it broke. Waits a second for a panel that is not on USB, as it may be on its
+/// way back. When the panel's USB has locked up and `replug` allows it, its port is
+/// power-cycled first.
+pub fn turn_off(screen: Option<Screen>, port: Option<&str>, replug: bool) -> anyhow::Result<()> {
+    if let Some(mut s) = screen
+        && s.turn_off().is_ok()
+    {
+        return Ok(());
+    }
+    let mut may_replug = replug;
+    let mut give_up = Instant::now() + TURN_OFF_WAIT;
+    loop {
+        let Err(e) = Screen::turn_off_now(port) else { return Ok(()) };
+        if may_replug && is_lockup(&e) {
+            let before = replug::arrival_time();
+            replug::request().context("the screen's USB has locked up")?;
+            replug::wait_for_arrival(before, REPLUG_TIMEOUT);
+            // Its serial port appears a moment after the panel does.
+            (may_replug, give_up) = (false, Instant::now() + TURN_OFF_WAIT);
+        } else if Instant::now() >= give_up {
+            return Err(e);
+        } else {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Cuts rectangles of more than [`STRIP_BYTES`] into strips of at most that, top to bottom.
+fn strips(rects: Vec<Rect>) -> Vec<Rect> {
+    let mut out = Vec::with_capacity(rects.len());
+    for r in rects {
+        // Rows are counted in fours, the grid of the diff, unless the height is not on it.
+        let unit = if r.h.is_multiple_of(4) { 4 } else { 1 };
+        let units = u32::from(r.h / unit);
+        let most = (STRIP_BYTES as u32 / (u32::from(r.w) * 2 * u32::from(unit))).max(1);
+        let n = units.div_ceil(most);
+        let edge = |i: u32| r.y + (units * i / n) as u16 * unit;
+        out.extend((0..n).map(|i| Rect::new(r.x, edge(i), r.w, edge(i + 1) - edge(i))));
+    }
+    out
 }
 
 /// Draws the rectangles of `frame` (a header write, then pixel writes), recording each in
@@ -403,12 +466,14 @@ fn worker(shared: &Shared, cfg: &LinkConfig) {
     let mut history = std::collections::VecDeque::with_capacity(HISTORY);
     // Setting changes still to send to the connected panel (a new connection sets them up).
     let (mut send_brightness, mut send_orientation) = (false, false);
+    let lights_out = cfg.lights_out;
+    let lights_out = move || lights_out.is_some_and(|f| f());
 
     loop {
         let frame = {
             let mut st = shared.state.lock().unwrap();
             loop {
-                if st.quit {
+                if st.quit || lights_out() {
                     break None;
                 }
                 if screen.is_none() && locked && Instant::now() >= next_presence_check {
@@ -438,6 +503,7 @@ fn worker(shared: &Shared, cfg: &LinkConfig) {
                     Duration::from_millis(500)
                 };
                 let wait = if screen.is_none() && locked { wait.min(Duration::from_millis(500)) } else { wait };
+                let wait = if cfg.lights_out.is_some() { wait.min(LIGHTS_OUT_POLL) } else { wait };
                 st = shared.wake.wait_timeout(st, wait).unwrap().0;
             }
         };
@@ -500,12 +566,12 @@ fn worker(shared: &Shared, cfg: &LinkConfig) {
             shown = None;
         }
 
-        let rects = match &shown {
+        let rects = strips(match &shown {
             Some(prev) if prev.width == frame.width && prev.height == frame.height => {
                 diff::changed_rects(prev, &frame, &cfg.diff)
             }
             _ => vec![frame.full_rect()],
-        };
+        });
         if rects.is_empty() && !send_brightness {
             shared.state.lock().unwrap().sending = false;
             continue;
@@ -526,7 +592,7 @@ fn worker(shared: &Shared, cfg: &LinkConfig) {
             Ok(()) => {
                 (send_brightness, send_orientation) = (false, false);
                 let commands = s.writes() - before;
-                let stopping = || shared.state.lock().unwrap().quit;
+                let stopping = || lights_out() || shared.state.lock().unwrap().quit;
                 let (result, bytes, writes) =
                     transmit(s, &frame, &rects, &mut history, epoch, total + commands, &stopping);
                 (result, bytes, writes + commands)
@@ -573,14 +639,65 @@ fn worker(shared: &Shared, cfg: &LinkConfig) {
     if let Some(action) = std::mem::take(&mut shared.state.lock().unwrap().control).on_exit {
         cfg.on_exit = action;
     }
-    if let Some(mut s) = screen {
-        let result = match cfg.on_exit {
-            ExitAction::Keep => Ok(()),
-            ExitAction::Dim => s.set_brightness(0),
-            ExitAction::Off => s.screen_off(),
-        };
-        if let Err(e) = result {
-            shared.state.lock().unwrap().stats.last_error = Some(format!("{e:#}"));
+    if cfg.on_exit == ExitAction::Off {
+        let result = turn_off(screen, cfg.port.as_deref(), cfg.replug);
+        shared.state.lock().unwrap().stats.turned_off =
+            Some(result.map(|()| Instant::now()).map_err(|e| format!("{e:#}")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn strips_cover_the_same_pixels_in_bounded_pieces() {
+        for r in [
+            Rect::new(0, 0, 320, 480),
+            Rect::new(4, 8, 40, 400),
+            Rect::new(0, 100, 320, 100),
+            Rect::new(0, 3, 320, 95),
+            Rect::new(16, 4, 16, 4),
+        ] {
+            let cut = strips(vec![r]);
+            assert!(cut.iter().all(|s| s.x == r.x && s.w == r.w && s.h > 0), "{cut:?}");
+            assert!(cut.iter().all(|s| s.area() * 2 <= STRIP_BYTES as u64), "{cut:?}");
+            assert!(cut.windows(2).all(|p| p[0].bottom() == p[1].y), "{cut:?}");
+            assert_eq!((cut[0].y, cut[cut.len() - 1].bottom()), (r.y, r.bottom()));
+            assert!(!r.h.is_multiple_of(4) || cut.iter().all(|s| s.h.is_multiple_of(4)), "{cut:?}");
         }
+        assert_eq!(strips(vec![Rect::new(0, 0, 320, 480)]).len(), 10);
+        assert_eq!(strips(vec![Rect::new(16, 4, 16, 4), Rect::new(0, 8, 320, 48)]).len(), 2);
+    }
+
+    #[test]
+    fn stops_by_itself_when_the_lights_go_out() {
+        static OUT: AtomicBool = AtomicBool::new(false);
+        // A port that does not exist, so nothing is sent.
+        let link = Link::start(LinkConfig {
+            port: Some("COM251".into()),
+            brightness: 50,
+            orientation: Orientation::Portrait,
+            diff: DiffConfig::default(),
+            on_exit: ExitAction::Off,
+            pace: Duration::ZERO,
+            settle: Duration::ZERO,
+            max_rate: 0.0,
+            hello: false,
+            replug: true,
+            lights_out: Some(|| OUT.load(Ordering::SeqCst)),
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert!(!link.is_finished());
+        OUT.store(true, Ordering::SeqCst);
+        let told = Instant::now();
+        while !link.is_finished() && told.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // It notices within 100 ms, waits a second for the screen, and says that it is not there.
+        let limit = TURN_OFF_WAIT + Duration::from_millis(500);
+        assert!(told.elapsed() < limit, "stopping took {:?}", told.elapsed());
+        assert!(matches!(link.stop().turned_off, Some(Err(e)) if e.contains("COM251")));
     }
 }

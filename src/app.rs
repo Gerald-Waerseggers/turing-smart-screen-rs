@@ -5,12 +5,13 @@ use crate::dashboard::{self, Dashboard, Design};
 use crate::device::Screen;
 use crate::diff::{self, DiffConfig};
 use crate::frame::Frame;
-use crate::link::{ExitAction, Link, LinkConfig, LinkStats};
+use crate::link::{self, ExitAction, Link, LinkConfig, LinkStats};
 use crate::protocol::{self, Orientation, rgb565};
 use crate::sensors::fps::Fps;
 use crate::sensors::{Sensors, Snapshot, win};
 use crate::settings::{self, Field, Pinned, Settings};
-use crate::shutdown::{self, NamedLock};
+use crate::shutdown::{self, NamedLock, Power};
+use crate::signalrgb;
 use crate::theme::Theme;
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
@@ -28,10 +29,7 @@ pub const PAUSE_LOCK: &str = "turing-screen-pause";
 pub const PAUSED_LOCK: &str = "turing-screen-paused";
 /// After the PC wakes up, the panel gets this long to come back on USB before the dashboard
 /// connects again.
-const AFTER_WAKE: Duration = Duration::from_secs(2);
-/// Windows says when the PC has woken up. Should that never come, the dashboard takes the
-/// screen back this long after letting go of it: while it runs, the PC is awake.
-const WAKE_FALLBACK: Duration = Duration::from_secs(60);
+const AFTER_WAKE: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 2000 });
 
 #[derive(Clone, Debug)]
 pub struct RunOptions {
@@ -130,14 +128,17 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
         max_rate: opts.max_rate,
         hello: true,
         replug: cur.replug,
+        lights_out: Some(shutdown::lights_out),
     };
     // `None` while another program has the screen (see PAUSE_LOCK); `paused` tells it so.
     let mut link = Some(Link::start(link_config(&cur)));
     let mut paused: Option<NamedLock> = None;
-    // While the PC sleeps (see `shutdown::sleeping`): since when the screen is let go of, and
-    // when to take it back after waking up.
-    let mut asleep_since: Option<Instant> = None;
+    // What the PC was doing at the last look (see `shutdown::Power`). While it is not in use
+    // the screen is off and let go of. Then: when to take it back, and when to make sure that
+    // it is still off after the PC woke up by itself.
+    let mut power = Power::Awake;
     let mut wake_at: Option<Instant> = None;
+    let mut alone_at: Option<Instant> = None;
     log(&format!(
         "Dashboard running at {} fps (sensors every {} ms, {} design, {} theme). Press Ctrl+C to stop.",
         cur.fps,
@@ -145,6 +146,8 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
         cur.design().label(),
         cur.theme().label
     ));
+    let mut reported_signalrgb: Option<bool> = None;
+    report_signalrgb(&mut reported_signalrgb, log);
 
     let mut next_sample = Instant::now();
     let mut snap = Snapshot::default();
@@ -160,23 +163,47 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
     let deadline = (opts.seconds > 0).then(|| Instant::now() + Duration::from_secs(opts.seconds));
     while !quit.load(Ordering::Relaxed) && deadline.is_none_or(|d| Instant::now() < d) {
         let now = Instant::now();
-        // Before the PC sleeps, let go of the screen at once: Windows waits about 2 s for that.
-        if shutdown::sleeping() {
-            if asleep_since.is_none() {
-                asleep_since = Some(now);
-                wake_at = None;
-                if let Some(l) = link.take() {
-                    let st = l.stop();
-                    let what = if st.connected { exit_effect(cur.on_exit) } else { "the screen was not connected" };
+        if power != Power::Awake {
+            shutdown::look_for_people();
+        }
+        let before = std::mem::replace(&mut power, shutdown::power());
+        if power != before {
+            match power {
+                // Windows waits about 2 s for this. The link has seen it as well and is turning
+                // the screen off already.
+                Power::Asleep => {
+                    let what = match link.take() {
+                        Some(l) => screen_outcome(&l.stop()),
+                        None if paused.is_some() => "another program has the screen".to_string(),
+                        None => "the screen is still off".to_string(),
+                    };
                     log(&format!("The PC is going to sleep; {what}."));
+                    shutdown::ready_for_sleep();
+                    (wake_at, alone_at) = (None, None);
                 }
-                shutdown::ready_for_sleep();
-            } else if asleep_since.is_some_and(|t| t.elapsed() >= WAKE_FALLBACK) {
-                shutdown::woke_up();
+                // When a person woke the PC, Windows says so right after this.
+                Power::Unattended => alone_at = Some(now + AFTER_WAKE),
+                Power::Awake if before == Power::Unattended && alone_at.is_none() => {
+                    log("Somebody is using the PC again.");
+                    wake_at = Some(now);
+                }
+                Power::Awake => {
+                    log("The PC woke up.");
+                    (wake_at, alone_at) = (Some(now + AFTER_WAKE), None);
+                }
             }
-        } else if asleep_since.take().is_some() {
-            log("The PC woke up.");
-            wake_at = Some(now + AFTER_WAKE);
+        }
+        if alone_at.is_some_and(|t| now >= t) {
+            alone_at = None;
+            log("The PC woke up by itself; the screen stays off until somebody uses the PC.");
+            // The panel keeps its state through a sleep. Should it have restarted, this turns
+            // it off again.
+            if cur.on_exit == ExitAction::Off
+                && paused.is_none()
+                && let Err(e) = link::turn_off(None, opts.port.as_deref(), cur.replug)
+            {
+                log(&format!("Could not make sure that the screen is off: {e:#}"));
+            }
         }
         if let Some(link) = &link {
             if now >= next_sample {
@@ -198,7 +225,12 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
         if last_check.elapsed() >= Duration::from_millis(500) {
             last_check = Instant::now();
             let wanted = opts.pausable && shutdown::instance_running(PAUSE_LOCK);
-            let awake = asleep_since.is_none() && wake_at.is_none_or(|t| Instant::now() >= t);
+            let awake = power == Power::Awake && wake_at.is_none_or(|t| Instant::now() >= t);
+            // The link stops by itself when the PC goes to sleep. If that was called off before
+            // this loop saw it, start a new one.
+            if awake && !shutdown::lights_out() && link.as_ref().is_some_and(Link::is_finished) {
+                link = None;
+            }
             if wanted && let Some(l) = link.take() {
                 log("Another program needs the screen; letting go of it.");
                 // Leave the screen as it is for that program.
@@ -261,6 +293,7 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
                         if let Some(f) = &st.failure_log {
                             log(&format!("After {} writes. The writes before the failure are in {}", st.writes, f.display()));
                         }
+                        report_signalrgb(&mut reported_signalrgb, log);
                     }
                 }
                 let replug_state = (st.replugs, st.replug_note.clone());
@@ -298,16 +331,29 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
     };
     let st = link.stop();
     // A connection clears the error, so one that is still set happened in this connection.
+    let screen = screen_outcome(&st);
     match &st.last_error {
         Some(e) => {
-            log(&format!("Stopped after {} writes; last error: {e}{}", st.writes, replug_hint(e)));
+            log(&format!("Stopped after {} writes; {screen}; last error: {e}{}", st.writes, replug_hint(e)));
             if let Some(f) = &st.failure_log {
                 log(&format!("The writes before the failure are in {}", f.display()));
             }
         }
-        None => log(&format!("Stopped cleanly after {} writes.", st.writes)),
+        None => log(&format!("Stopped cleanly after {} writes; {screen}.", st.writes)),
     }
     Ok(())
+}
+
+/// Logs that SignalRGB, which freezes the screen, is running or was closed. Checked at the start
+/// and at lock-ups; `last` keeps what was found, so each is logged once.
+fn report_signalrgb(last: &mut Option<bool>, log: &mut dyn FnMut(&str)) {
+    let running = signalrgb::running();
+    match last.replace(running) {
+        Some(before) if before == running => {}
+        _ if running => log(signalrgb::ADVICE),
+        Some(_) => log("SignalRGB is no longer running."),
+        None => {}
+    }
 }
 
 /// Logs each game the Gaming design shows, the switch to Classic when no game is in front, and
@@ -331,12 +377,16 @@ fn report_fps(fps: &Fps, last: &mut Option<String>, log: &mut dyn FnMut(&str)) {
     }
 }
 
-/// What an exit action does to the screen, for the log.
-fn exit_effect(action: ExitAction) -> &'static str {
-    match action {
-        ExitAction::Keep => "leaving the last picture lit",
-        ExitAction::Dim => "turning the backlight off",
-        ExitAction::Off => "sending the screen-off command",
+/// What became of the screen when a link stopped, for the log.
+fn screen_outcome(st: &LinkStats) -> String {
+    match (&st.turned_off, shutdown::notice()) {
+        (None, _) => "left the last picture lit".to_string(),
+        (Some(Ok(at)), Some(notice)) => {
+            let ms = at.saturating_duration_since(notice).as_millis();
+            format!("turned the screen off {ms} ms after Windows announced it")
+        }
+        (Some(Ok(_)), None) => "turned the screen off".to_string(),
+        (Some(Err(e)), _) => format!("could not turn the screen off: {e}"),
     }
 }
 
@@ -477,6 +527,7 @@ pub fn demo(port: Option<&str>, fps: u32, seconds: u64, brightness: u8, quit: &A
         max_rate: 0.0,
         hello: false,
         replug: true,
+        lights_out: None,
     });
     let (w, h) = (dashboard::WIDTH, dashboard::HEIGHT);
     let mut cv = Canvas::new(w, h, Rgb::BLACK);
@@ -663,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn lets_go_of_the_screen_while_the_pc_sleeps() {
+    fn keeps_the_screen_off_until_somebody_is_back() {
         // A port that does not exist: the link keeps retrying, which is enough here.
         let opts = RunOptions { port: Some("COM250".into()), pausable: false, ..RunOptions::default() };
         let quit = Arc::new(AtomicBool::new(false));
@@ -680,19 +731,38 @@ mod tests {
             return;
         }
 
-        let started = Instant::now();
-        assert!(shutdown::prepare_for_sleep(), "the dashboard did not let go of the screen in time");
-        assert!(started.elapsed() < Duration::from_millis(500), "letting go took {:?}", started.elapsed());
-        assert!(wait_for_line(&lines, "The PC is going to sleep", Duration::from_secs(1)));
-        // Asleep: the screen stays let go of.
-        thread::sleep(Duration::from_millis(700));
-        assert!(!lines.lock().unwrap().iter().any(|l| l.starts_with("Taking the screen back")));
+        let count = |start: &str| lines.lock().unwrap().iter().filter(|l| l.starts_with(start)).count();
+        let sleep = || {
+            let started = Instant::now();
+            assert!(shutdown::prepare_for_sleep(), "the screen was not off in time");
+            // Of that, it spends a second waiting for the missing screen.
+            assert!(started.elapsed() < Duration::from_millis(1600), "that took {:?}", started.elapsed());
+        };
 
-        shutdown::woke_up();
+        // Somebody puts the PC to sleep and wakes it: Windows sends both messages.
+        sleep();
+        assert!(wait_for_line(&lines, "The PC is going to sleep; could not turn the screen off: opening COM250", Duration::from_secs(1)));
+        thread::sleep(Duration::from_millis(700));
+        assert_eq!(count("Taking the screen back"), 0);
+        shutdown::resumed();
+        shutdown::person_is_back();
         assert!(wait_for_line(&lines, "The PC woke up.", Duration::from_secs(1)));
-        let woke = Instant::now();
-        assert!(wait_for_line(&lines, "Taking the screen back.", Duration::from_secs(4)));
-        assert!(woke.elapsed() >= AFTER_WAKE - Duration::from_millis(150), "took the screen back after {:?}", woke.elapsed());
+        assert!(wait_for_line(&lines, "Taking the screen back.", Duration::from_secs(3)));
+        assert_eq!(count("The PC woke up by itself"), 0);
+
+        // The network card wakes it twice: only the first message comes, and the screen stays off.
+        for wakes in 1..=2 {
+            sleep();
+            shutdown::resumed();
+            thread::sleep(AFTER_WAKE + Duration::from_millis(900));
+            assert_eq!(count("The PC woke up by itself"), wakes);
+            assert_eq!(count("Taking the screen back"), 1, "lit the screen with nobody there");
+        }
+        // Then somebody moves the mouse.
+        shutdown::person_is_back();
+        assert!(wait_for_line(&lines, "Somebody is using the PC again.", Duration::from_secs(1)));
+        thread::sleep(Duration::from_millis(900));
+        assert_eq!(count("Taking the screen back"), 2);
 
         quit.store(true, Ordering::SeqCst);
         worker.join().unwrap().unwrap();

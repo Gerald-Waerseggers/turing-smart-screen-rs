@@ -20,6 +20,8 @@ pub const NATIVE_HEIGHT: u16 = 480;
 
 /// Baud rate the vendor opens the port with. The link is USB CDC, so it does not limit speed.
 pub const BAUD: u32 = 115_200;
+/// Bytes in one USB packet. The panel reads a command from the start of a packet.
+pub const PACKET: usize = 64;
 
 /// Measured intake rate of the panel (two 64-byte USB packets per millisecond).
 /// A full 320x480 frame (307,206 bytes) therefore takes about 2.4 s.
@@ -132,6 +134,17 @@ pub fn orientation(o: Orientation) -> [u8; 16] {
     b
 }
 
+/// Commands that turn the panel dark even while it waits for up to `pending` more bytes of a
+/// bitmap: backlight 0 and SCREEN_OFF in turn, each in a USB packet of its own, padded with
+/// zeros. The panel takes packets as pixels until the bitmap is complete and obeys the next
+/// ones. Write them in multiples of 64 bytes, so that each command starts a packet.
+pub fn off_packets(pending: usize) -> Vec<u8> {
+    let mut pair = [0u8; 2 * PACKET];
+    pair[..6].copy_from_slice(&brightness(0));
+    pair[PACKET..PACKET + 6].copy_from_slice(&simple(Command::ScreenOff));
+    pair.repeat(pending.div_ceil(pair.len()) + 2)
+}
+
 /// Header announcing a `w` x `h` bitmap at `(x, y)` (end coordinates are inclusive).
 pub fn bitmap_header(x: u16, y: u16, w: u16, h: u16) -> [u8; 6] {
     debug_assert!(w > 0 && h > 0);
@@ -206,6 +219,19 @@ mod tests {
     fn header_roundtrips_all_coordinate_bits() {
         for &(x, y, ex, ey) in &[(0, 0, 0, 0), (1023, 1023, 1023, 1023), (319, 479, 5, 77), (513, 2, 700, 1000)] {
             assert_eq!(unpack(header(Command::DisplayBitmap, x, y, ex, ey)), (x, y, ex, ey, 197));
+        }
+    }
+
+    #[test]
+    fn off_packets_outlast_a_pending_bitmap() {
+        for pending in [0, 1, 64, 128, 4092, 30_719, 30_720] {
+            let bytes = off_packets(pending);
+            assert_eq!(bytes.len() % PACKET, 0);
+            // Whatever part of a packet the bitmap still takes, both commands follow whole.
+            let rest = &bytes[pending.div_ceil(PACKET) * PACKET..];
+            let commands: Vec<u8> = rest.chunks(PACKET).map(|p| p[5]).collect();
+            assert!(commands.contains(&(Command::SetBrightness as u8)) && commands.contains(&(Command::ScreenOff as u8)));
+            assert!(rest.chunks(PACKET).all(|p| p[6..].iter().all(|&b| b == 0)));
         }
     }
 

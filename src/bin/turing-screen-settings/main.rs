@@ -378,13 +378,13 @@ impl App {
 
         section(ui, "Behavior");
         egui::Grid::new("behavior").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-            ui.label("On exit and sleep")
-                .on_hover_text("What the screen does when the dashboard stops, and when the PC sleeps or shuts down");
+            ui.label("PC asleep or off")
+                .on_hover_text("What the screen does when the PC sleeps or shuts down, and when the dashboard stops");
             egui::ComboBox::from_id_salt("on-exit")
                 .width(200.0)
                 .selected_text(exit_label(e.on_exit))
                 .show_ui(ui, |ui| {
-                    for action in [ExitAction::Dim, ExitAction::Keep, ExitAction::Off] {
+                    for action in [ExitAction::Off, ExitAction::Keep] {
                         ui.selectable_value(&mut e.on_exit, action, exit_label(action));
                     }
                 });
@@ -394,12 +394,7 @@ impl App {
             ui.end_row();
         });
         if e.on_exit == ExitAction::Off {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("On the test unit the screen stopped answering after the screen-off command, until it was replugged.")
-                    .size(12.0)
-                    .color(ui.visuals().warn_fg_color),
-            );
+            note(ui, "After a sleep the screen stays off until somebody uses the PC, even when the network wakes it.");
         }
         note(ui, "Recovering power-cycles the screen's USB port when it stops responding, as if it had been replugged.");
         ui.add_space(8.0);
@@ -639,9 +634,8 @@ fn note(ui: &mut egui::Ui, text: &str) {
 
 fn exit_label(action: ExitAction) -> &'static str {
     match action {
-        ExitAction::Dim => "Turn the backlight off",
+        ExitAction::Off => "Turn the screen off",
         ExitAction::Keep => "Keep the last picture lit",
-        ExitAction::Off => "Send the screen-off command",
     }
 }
 

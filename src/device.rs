@@ -18,6 +18,10 @@ pub const DEFAULT_PACE: Duration = Duration::from_millis(1);
 /// Pixel data goes out in writes of at most this many bytes, as the vendor app sends it
 /// (display width x 8 = 40 full USB packets).
 const CHUNK: usize = 2560;
+/// Most pixel bytes the link puts in one bitmap: 320 x 48 pixels, a quarter of a second. The
+/// panel obeys no command before the bitmap it is receiving is complete, so this bounds how
+/// long turning it off can take.
+pub const STRIP_BYTES: usize = 30_720;
 
 /// A serial port as seen by the OS.
 #[derive(Debug, Clone)]
@@ -307,6 +311,34 @@ impl Screen {
         self.send(&protocol::simple(Command::ScreenOff))
     }
 
+    /// Turns the panel dark and blanks its picture. Backlight 0 and SCREEN_OFF go out twice, in
+    /// case the panel misses one: it is dark within a few milliseconds. The black fill then
+    /// runs inside the panel for 0.7 s, so that no stale picture shows when it is lit again.
+    pub fn turn_off(&mut self) -> Result<()> {
+        for _ in 0..2 {
+            self.set_brightness(0)?;
+            self.screen_off()?;
+        }
+        // Like CLEAR, sent in portrait; every session sets its own orientation.
+        self.set_orientation(Orientation::Portrait)?;
+        self.to_black()
+    }
+
+    /// Opens the panel just to turn it dark, whatever state it is in. Unlike [`Screen::open`]
+    /// this never reboots it, which would take seconds and light it up. When the previous
+    /// session did not end cleanly, the panel may still be waiting for the rest of a bitmap: it
+    /// takes the off packets as pixels until that is complete, and obeys the next ones.
+    pub fn turn_off_now(port: Option<&str>) -> Result<()> {
+        let mut screen = Self::open_port(port)?;
+        if session_marker().exists() {
+            for chunk in protocol::off_packets(STRIP_BYTES).chunks(CHUNK) {
+                screen.send(chunk)?;
+            }
+        }
+        // The session marker stays, so the next session still reboots the panel.
+        screen.turn_off()
+    }
+
     pub fn set_brightness(&mut self, percent: u8) -> Result<()> {
         self.send(&protocol::brightness(percent))
     }
@@ -326,7 +358,7 @@ impl Screen {
         self.set_orientation(o)
     }
 
-    /// Firmware black fill (the vendor lists it as untested).
+    /// Firmware black fill. It keeps the panel busy for 0.7 s, as CLEAR does.
     pub fn to_black(&mut self) -> Result<()> {
         self.send(&protocol::simple(Command::ToBlack))
     }

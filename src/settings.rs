@@ -27,7 +27,7 @@ pub struct Settings {
     pub fps: u32,
     /// Sensor sampling period in milliseconds.
     pub sample_ms: u64,
-    /// What happens to the backlight when the dashboard stops.
+    /// What happens to the screen when the dashboard stops or the PC sleeps.
     pub on_exit: ExitAction,
     /// Power-cycle the panel's USB port when it locks up.
     pub replug: bool,
@@ -46,7 +46,7 @@ impl Default for Settings {
             orientation: Orientation::Portrait,
             fps: 20,
             sample_ms: 500,
-            on_exit: ExitAction::Dim,
+            on_exit: ExitAction::Off,
             replug: true,
             themes: BTreeMap::new(),
         }
@@ -188,7 +188,6 @@ impl Settings {
             Field::SampleMs => format!("sensors every {} ms", self.sample_ms),
             Field::OnExit => match self.on_exit {
                 ExitAction::Keep => "keeps the picture on exit",
-                ExitAction::Dim => "dims on exit",
                 ExitAction::Off => "turns the screen off on exit",
             }
             .to_string(),
@@ -281,6 +280,9 @@ mod tests {
         assert_eq!((partial.design(), partial.theme().name), (Design::Classic, "ember"));
         assert_eq!(partial.sample_ms, 500);
         assert_eq!(Settings::from_toml("\u{feff}brightness = 7\n").unwrap().brightness, 7);
+        // An older name of the same choice.
+        assert_eq!(Settings::from_toml("on-exit = \"dim\"\n").unwrap().on_exit, ExitAction::Off);
+        assert!(plain.to_toml().contains("on-exit = \"off\""));
     }
 
     #[test]

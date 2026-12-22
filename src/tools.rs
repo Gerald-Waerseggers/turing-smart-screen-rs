@@ -10,6 +10,7 @@ use crate::frame::Frame;
 use crate::protocol::{self, Orientation, SubRevision};
 use crate::replug;
 use crate::sensors::{Snapshot, adl};
+use crate::signalrgb;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -201,6 +202,9 @@ pub fn replug_status(out: Out) -> Result<()> {
         out(&format!("Replug task: installed ({})", replug::install_dir().join(replug::HELPER_EXE).display()));
     } else {
         out("Replug task: not installed (`turing-screen replug --install` sets it up)");
+    }
+    if signalrgb::running() {
+        out(signalrgb::ADVICE);
     }
     Ok(())
 }

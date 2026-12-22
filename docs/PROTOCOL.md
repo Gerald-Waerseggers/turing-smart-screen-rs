@@ -56,8 +56,8 @@ b5 = command
 | HELLO | 69 | Sent as six 69s. The original Turing 3.5" does not reply. Other models reply with six 1s (UsbMonitor 3.5"), 2s (5") or 3s (7"). |
 | RESET | 101 | Reboots the panel (verified: drops off USB, back on the same COM port after ~2-3 s). |
 | CLEAR | 102 | Fills white. The vendor switches to portrait first because it misbehaves otherwise. |
-| TO_BLACK | 103 | Fills black; marked untested by the vendor. |
-| SCREEN_OFF / SCREEN_ON | 108 / 109 | Backlight. |
+| TO_BLACK | 103 | Fills black. The vendor marks it untested, but it works, and like CLEAR keeps the panel busy for 715 ms. |
+| SCREEN_OFF / SCREEN_ON | 108 / 109 | Turns the panel dark, and on again. It takes commands and pictures while it is off. |
 | SET_BRIGHTNESS | 110 | Level in the x field, inverted: 0 is brightest, 255 darkest. The vendor sends `(100 - percent) * 255 / 100`. |
 | SET_ORIENTATION | 121 | 16 bytes: header, `100 + orientation`, width (big-endian u16), height (big-endian u16), 5 zero bytes. Orientation: 0 portrait, 1 reverse portrait, 2 landscape, 3 reverse landscape. |
 | SET_MIRROR, DISPLAY_PIXELS | 122, 195 | For newer "UsbMonitor" panels; not used here. |
@@ -93,6 +93,11 @@ Vendor start-up order: optional RESET, HELLO, SCREEN_ON, SET_BRIGHTNESS, SET_ORI
 | Dashboard at 8 bitmaps per second (1.2 updates per second, 50 KB/s), 12 minutes, with the replug task, starting on a locked-up panel | Locked up 213 s and 64 s after connecting, then ran the last 7 minutes. Recovered all three times without a prompt, drawing again 4 to 5 s after each lock-up |
 | Dashboard at about 57 bitmaps per second (13 updates per second, 27 KB/s), 5 minutes, with the replug task, starting on a locked-up panel | Locked up 187 s after connecting. Recovered both times without a prompt, drawing again 4 to 5 s later |
 | CTS, DSR and DCD while a full frame is sent | Always low; with RTS/CTS handshaking the frame takes the same 2.4 s |
+| CLEAR and TO_BLACK | The next command waits 715 ms, every time. After an unknown command (104) it does not wait |
+| SCREEN_OFF, 60 ms later SCREEN_ON and a 64x64 bitmap, 60 times | No error. Bitmaps take the same 70 ms while the panel is off |
+| A command padded with zeros to a 64-byte packet, alone and as the second packet of a write | Obeyed |
+| A bitmap cut short (at 4,096 and 4,100 of its 8,192 bytes, at 1,000 and 30,719 of 30,720), then padded commands | Taken as pixels until the bitmap was complete, then obeyed, every time |
+| Port cycle in the middle of a bitmap | The panel still waits for the rest of it: the cycle resets its USB, not its firmware |
 
 The intake rate is the panel's own limit. It is the reason a full repaint is always visible as a
 top-to-bottom wipe, whatever the host does.
@@ -119,6 +124,27 @@ Correct framing does not prevent the lock-ups described under hazard 2, and neit
 vendor's pacing (one write per 1 ms tick, pixels in 2,560-byte pieces), which this driver also
 uses (`--gap-ms`, default 1).
 
+## Turning it off
+
+The panel runs on USB power, which stays on while the PC sleeps and, on many PCs, while it is
+off. So the driver turns the panel off itself:
+
+1. SET_BRIGHTNESS 0 and SCREEN_OFF, each twice. That takes 5 ms.
+2. SET_ORIENTATION portrait and TO_BLACK. The fill runs on inside the panel for 0.7 s, so that no
+   stale picture shows when the panel is lit again.
+
+The panel obeys none of this before the bitmap it is receiving is complete, and a full frame
+takes 2.4 s, longer than the 2 s or so that Windows waits before a sleep. The link therefore
+sends large rectangles in strips of at most 30,720 bytes, a quarter of a second each, and can
+stop after any of them.
+
+After a broken connection the panel may still be waiting for the rest of a strip. Rebooting it
+(hazard 1) would take seconds and light it up. Instead the driver sends 484 packets,
+SET_BRIGHTNESS 0 and SCREEN_OFF in turn, each padded with zeros to 64 bytes: the panel takes
+them as pixels until the strip is complete, and obeys the next ones. This turned it off 0.3 s
+after its connection broke. When its USB has locked up (hazard 2) a port cycle comes first. That
+should add up to about 0.8 s, but there has been no lock-up yet to test it with.
+
 ## Why the vendor app looks slow
 
 The vendor app redraws every widget as a whole image on a fixed interval (CPU load every second,
@@ -135,8 +161,10 @@ scheduler tick, so when the panel is busy, stale images queue up behind each oth
    is complete; the next packet then starts with six of them, which is a RESET. Recovery from a
    panel left waiting for 207,200 pixel bytes took 4.9 s. This driver writes a session marker
    file and runs this recovery automatically when the previous session did not end cleanly.
-2. **The panel's USB locks up at random while it receives bitmaps.** It has happened more than
-   a dozen times in testing. What happens:
+2. **The panel's USB locks up while SignalRGB runs** (see the trigger below). What happens:
+   * The panel stops answering on USB about 2 ms into the descriptor request: the host's
+     transfers to it fail with transaction errors (`STATUS_UNSUCCESSFUL`, USBD status
+     `0xC0000011`, `USBD_STATUS_XACT_ERROR`), the pending read on its bulk IN pipe first.
    * A write fails with "A device attached to the system is not functioning" (Windows error
      31), and so does every later write and every attempt to open the port, from any process.
    * The panel stays enumerated and keeps its last picture, but stops answering on USB: a
@@ -149,10 +177,31 @@ scheduler tick, so when the panel is busy, stale images queue up behind each oth
    * Ejecting the device (`CM_Request_Device_Eject`), which needs no administrator rights,
      makes things worse: the device then stays "held for eject" until its port is cycled. A
      serial break or DTR/RTS toggling does nothing.
-   * After a port cycle the firmware may still be inside the bitmap it was receiving, so the
+   * After a port cycle the firmware is still inside the bitmap it was receiving, so the
      driver reboots the panel (the recovery of hazard 1) before drawing again.
 
-   The lock-ups come at random times, at the same rate whatever is sent. Stress runs froze after
+   **The trigger.** SignalRGB, a lighting app, lists the PC's serial ports about once a second,
+   with Qt's `QSerialPortInfo`. For every USB serial device, Qt (`Qt6SerialPort.dll`,
+   disassembled) reads three string descriptors through the device's hub
+   (`IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION`): the languages (index 0), the maker and the
+   product. They reach the panel as three control transfers 2 and 3 ms apart. USB traces (the
+   USBXHCI, UCX and USBHUB3 ETW providers) of six lock-ups show each one starting about 2 ms
+   after the second or third of these started. The reads take under 1 % of the time, so six out
+   of six is no coincidence. With SignalRGB running the panel locked up every 2 minutes on
+   average; in the nearly three hours of drawing after it was closed, not once.
+
+   The reads alone do not do it. A test program sent the same three requests 2,866 times, with
+   small bitmaps arriving in the middle of them, and read the product string another 2,001 times
+   during larger ones, all without a lock-up, with the backlight off and at 100 %. What else
+   SignalRGB does at those moments is unknown. A plugin in `Documents\WhirlwindFX\Plugins` that
+   replaces SignalRGB's own for this screen (`Plugins\Turzx`) makes no difference, since it is Qt
+   that reads the strings. Device and configuration descriptor requests never reach the panel:
+   the hub driver answers them from its cache.
+
+   This explains why the lock-ups came at the same rate whatever was sent.
+
+   The rest of this hazard is the history from before the trigger was known. The lock-ups came
+   at random times, at the same rate whatever was sent. Stress runs froze after
    29 s to 8 minutes, from 16x4 bitmaps at 263 per second (35 KB/s) to 64x32 bitmaps at 28 per
    second (115 KB/s). One bitmap per second (0.13 KB/s) froze after 464 s, having sent 463
    bitmaps, where other runs sent up to 41,146. Dashboard runs froze after 11 s to 3.5 minutes,
@@ -164,9 +213,8 @@ scheduler tick, so when the panel is busy, stale images queue up behind each oth
    2.5 minutes apart on average (median 1.5 minutes, 4 s to 13 minutes). The rate was not
    steady: one per 7 minutes until mid-afternoon, then one every 1 to 2 minutes. The dashboard
    now logs the PC's load, GPU temperature and power with each lock-up, to tell whether they
-   follow load or heat. So the trigger looks independent of the data: the panel's firmware,
-   its USB connection or the host's USB controller. Untested: whether it also happens while
-   nothing is sent, and whether another port or cable avoids it. The vendor app is not immune:
+   follow load or heat. Lock-ups came more often while the CPU was busy: eight in eight
+   minutes during a compile. The vendor app is not immune:
    its log shows five "Failed to send serial data to device" errors in its first week on this
    unit, 1 to 15 minutes after it started, each followed by COM3 being gone a second later (here
    the port stays). Its later sessions, of unknown length, logged none. The panel never sends
@@ -177,10 +225,9 @@ scheduler tick, so when the panel is busy, stale images queue up behind each oth
    locks up, it cycles the panel's port through a scheduled task that `turing-screen replug
    --install` sets up, reboots the panel and repaints. In testing it was drawing again 4 to 5 s
    after each lock-up.
-3. **SCREEN_OFF was suspected and is probably innocent.** One lock-up showed at the
-   dashboard's exit, right after SCREEN_OFF; the others came mid-run without it. The dashboard
-   dims the backlight with SET_BRIGHTNESS 0 on exit anyway (`--on-exit dim`), which avoids the
-   question.
+3. **SCREEN_OFF is safe.** An early lock-up showed at the dashboard's exit, right after
+   SCREEN_OFF, while SignalRGB was running. With SignalRGB closed, turning the panel off and on
+   60 times caused none.
 
 ## Dashboard on the device
 
@@ -188,16 +235,13 @@ Measured with `turing-screen run --stats` on this unit, paced as above: 11 to 16
 second at 15 to 34 KB/s, about 4 to 5 rectangles per update, the link busy 22 to 44 % of the
 time.
 Before pacing it sent 15 to 17 updates per second using about 4 % of one CPU core and 65 MB of
-memory. It locks up every 1 to 7 minutes on average (hazard 2) and, with the replug task
-installed, draws again 4 to 5 s later (median 4 s, at most 20 s over 45 lock-ups).
+memory. While SignalRGB probed it, it locked up every 1 to 7 minutes on average (hazard 2) and,
+with the replug task installed, drew again 4 to 5 s later (median 4 s, at most 20 s over 45
+lock-ups).
 
 ## Open questions
 
-* What triggers a lock-up, and whether the fault is in the panel's firmware, its USB connection
-  or the host's USB stack (the hub fails requests without reaching the panel). It looks random
-  in time, whatever is sent. Untested: whether it happens while nothing is sent, and whether
-  another USB port or cable avoids it.
+* What it takes, besides string descriptor reads, to lock the panel up (hazard 2).
 * Whether bitmaps under 64 pixels (two packets) are safe; the driver widens smaller
   rectangles so it never sends them.
-* Whether SCREEN_OFF is safe.
 * Whether TO_BLACK and CLEAR accept a sub-rectangle.

@@ -30,7 +30,8 @@ the panel shows. It then sends only the pixels that changed:
 
 It also recovers by itself: it reconnects when the screen is unplugged, reboots the panel when
 a previous session died in the middle of a transfer, and power-cycles the screen's USB port when
-the panel locks up (see [When the screen freezes](#when-the-screen-freezes)).
+the panel locks up (see [When the screen freezes](#when-the-screen-freezes)). When the PC sleeps
+or shuts down it turns the screen off, and after a sleep it keeps it off until somebody is back.
 
 ## Build
 
@@ -62,7 +63,7 @@ dashboard if it starts at sign-in (see [Start at sign-in](#start-at-sign-in)).
 | `turing-screen demo` | Animated demo of partial updates. |
 | `turing-screen image photo.jpg [--fill]` | Show an image. |
 | `turing-screen fill ff7a00` | Fill with a color. |
-| `turing-screen brightness 50`, `on` | Backlight. (`off` exists, but see the notes.) |
+| `turing-screen brightness 50`, `off`, `on` | Set the brightness, or turn the screen off and on. |
 | `turing-screen reset` | Reboot the panel, which also unsticks it. |
 | `turing-screen replug` | Power-cycle the screen's USB port, like unplugging and replugging it. `--install`, `--status`, `--uninstall`: see below. |
 | `turing-screen sensors [--watch] [--adl-dump]` | Show the sensor readings. |
@@ -77,9 +78,8 @@ The screen is found by its USB ID; add `--port COM3` to choose a port. The setti
 
 `turing-screen-bg.exe` is the dashboard without a console window. It takes the same options as
 `run` and logs to `turing-screen-bg.log` next to itself. On sign-out or shutdown it finishes the
-bitmap in flight and turns the backlight off. It does the same before the PC sleeps (the panel
-runs on USB power, which stays on during sleep), and draws again a few seconds after the PC
-wakes up. To start it whenever you sign in:
+bitmap in flight and turns the screen off. It does the same before the PC sleeps, and draws again
+a few seconds after somebody wakes the PC (see [Notes](#notes)). To start it whenever you sign in:
 
 ```powershell
 pwsh -File scripts\autostart.ps1
@@ -130,8 +130,8 @@ Graphite or Paper, a light one. **Save picture...** writes the preview to a PNG 
 resolution.
 
 The **Screen** tab has the brightness (the preview dims to match), upright or upside down, the
-animation frame rate, how often the sensors are read, what the backlight does when the dashboard
-stops, and whether the dashboard recovers from freezes by itself.
+animation frame rate, how often the sensors are read, what the screen does while the PC is asleep
+or off, and whether the dashboard recovers from freezes by itself.
 
 **Apply** (Ctrl+S) saves the settings to `%APPDATA%\turing-screen\settings.toml`. A running
 dashboard checks that file twice a second and applies changes at once. A new design or theme
@@ -148,7 +148,7 @@ brightness = 80
 orientation = "portrait"   # or "reverse-portrait"
 fps = 20
 sample-ms = 500
-on-exit = "dim"            # keep, dim or off
+on-exit = "off"            # or "keep" the last picture lit
 replug = true
 
 [themes]                   # a design not listed here uses its own theme
@@ -164,11 +164,12 @@ Cores, Graphite for Clock and Crimson for Gaming. `--theme` on the command line 
 
 The **Advanced** tab has the command line's tools, with their output below them:
 
-* **Screen**: brightness, backlight on and off, fill with a color, and show an image (browse
+* **Screen**: brightness, screen on and off, fill with a color, and show an image (browse
   for it or drop it on the window), whole or cropped to fill, in any orientation.
 * **Device**: the port the tools use, identify the panel, list the serial ports, reboot the panel.
 * **Freeze recovery**: replug the screen now, check its USB connection, and install or remove the
-  replug helper (see [When the screen freezes](#when-the-screen-freezes)).
+  replug helper (see [When the screen freezes](#when-the-screen-freezes)). It also says when
+  SignalRGB is running.
 * **Diagnostics**: the benchmark, the demo, the stress test, a test run of the dashboard with
   other link settings, and a simulation of the link load without the screen.
 * **Sensors**: the live readings, and every sensor AMD's driver reports.
@@ -180,11 +181,20 @@ of the window, or until the window closes. Long tools have a **Stop** button.
 
 ## When the screen freezes
 
-The panel's USB locks up at random: on the test unit every 2.5 minutes on average over two
-hours of drawing (median 1.5 minutes, from 4 seconds to 13 minutes), in bursts at some times of
-day, whether it was being sent hundreds of bitmaps per second or one. The screen keeps its last picture, and
-every write fails with "A device attached to the system is not functioning". Sending less does
-not help, and nothing sent over the serial port brings it back. Power-cycling its USB port
+**SignalRGB froze it.** SignalRGB, a lighting app, lists the PC's serial ports about once a second,
+and for that reads three text strings from every USB serial device, this screen included. While
+it ran, the test unit's USB locked up every 2 minutes on average, from 4 seconds to half an hour
+apart, more often while the CPU was busy. USB traces of six lock-ups showed each start 2 ms after
+one of SignalRGB's reads reached the screen. In the nearly three hours of drawing after SignalRGB
+was closed there was none.
+
+No setting or plugin of SignalRGB stops those reads. Close it (right-click its tray icon), and keep
+it from starting with Windows (Task Manager, **Startup apps**). The dashboard's log says so when
+SignalRGB is running, and so does the settings window, under **Advanced** > **Freeze recovery**.
+
+**Whatever else freezes it** is undone by power-cycling its USB port. When the panel locks up,
+the screen keeps its last picture and every write fails with "A device attached to the system is
+not functioning". Nothing sent over the serial port brings it back. Power-cycling its USB port
 does, which is what replugging the cable does too. `turing-screen replug` does it in software:
 it finds the hub port that holds the screen, checks that the hub reports the screen's USB ID on
 it, and cycles that port. The screen is back on USB within half a second.
@@ -210,9 +220,6 @@ reboots, and the dashboard repaints it, which takes another 2.5 seconds. Add `--
 * `turing-screen replug --uninstall` removes the task and the helper.
 * Without the task, run `turing-screen replug` in a terminal opened as administrator, or unplug
   and replug the cable.
-* Since the lock-ups do not depend on what is sent, the cause is in the panel, its USB
-  connection or the PC's USB controller. Another USB header or port might avoid them
-  (untested).
 * The dashboard logs each lock-up with what the PC was doing: CPU and GPU load, GPU temperature
   and power, and disk traffic. Over a day this shows whether they follow load or heat.
 
@@ -276,11 +283,19 @@ run.
 
 * **Brightness.** The vendor's config used 100 %. The upstream project warns that the 3.5"
   panel can get hot at full brightness, so consider `--brightness 50` to 70.
-* **On exit**, and while the PC sleeps, the dashboard dims the backlight to 0 (`--on-exit dim`).
-  `--on-exit keep` leaves the last frame lit. `--on-exit off` and `turing-screen off` send SCREEN_OFF. The test unit
-  once stopped answering on USB right after it, probably one of the random lock-ups (hazard 3
-  in [docs/PROTOCOL.md](docs/PROTOCOL.md)).
-* **Freezes** are recovered automatically once `turing-screen replug --install` has run; see
+* **Sleep and shutdown.** The screen runs on USB power, which stays on while the PC sleeps and,
+  on many PCs, while it is off. So the dashboard turns the screen off itself when Windows
+  announces a sleep, a sign-out or a shutdown, and when you stop it (`--on-exit keep` leaves the
+  last picture lit instead). That takes a quarter of a second at most, or about a second when the
+  screen's USB connection has just failed. The log says how long it took.
+* **After a sleep** the screen stays off until somebody uses the PC. A network card can wake a PC
+  every few minutes all night, and Windows keeps the monitors off then too. The log says when the
+  PC woke up by itself, and `powercfg /lastwake` names what woke it last.
+* **Without a warning** the dashboard can do nothing: when the PC loses power, or is switched off
+  by holding its power button, the screen keeps its last picture for as long as its USB port has
+  power. Some BIOSes can cut that power while the PC is off; look for a setting called ErP.
+* **Freezes** stop when SignalRGB is closed. Any others are recovered automatically once
+  `turing-screen replug --install` has run; see
   [When the screen freezes](#when-the-screen-freezes) and hazard 2 in
   [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
@@ -293,6 +308,7 @@ run.
 | `src/diff.rs` | Changed-rectangle detection with a byte cost model |
 | `src/link.rs` | Background sender: newest frame wins, reconnects, replugs after lock-ups |
 | `src/replug.rs` | USB port power-cycle and the scheduled task that allows it without a UAC prompt |
+| `src/signalrgb.rs` | Tells whether SignalRGB, which freezes the screen, is running |
 | `src/canvas.rs` | Anti-aliased drawing and cached glyphs |
 | `src/dashboard/` | The 320x480 designs: `mod.rs` keeps the readings, animation and shared drawing, and each design has its own file |
 | `src/app.rs` | The dashboard loop, with pausing for the settings window; the benchmark, demo and simulation |
@@ -300,7 +316,7 @@ run.
 | `src/theme.rs` | The color themes |
 | `src/settings.rs` | The settings file, shared with the settings window |
 | `src/sensors/` | PDH, Win32 and AMD ADL bindings, and the frame-rate trace (`fps.rs`, ETW) |
-| `src/shutdown.rs` | Clean exit on Ctrl+C, console close, logoff and shutdown; sleep and wake-up |
+| `src/shutdown.rs` | Clean exit on Ctrl+C, console close, logoff and shutdown; sleep, wake-up and whether somebody is there |
 | `src/bin/turing-screen-bg.rs` | The dashboard without a console window |
 | `src/bin/turing-screen-replug.rs` | The helper the replug task runs |
 | `src/bin/turing-screen-settings/` | The settings window (egui): `main.rs` the Design and Screen tabs with the live preview, `advanced.rs` the Advanced tab, `dialog.rs` the Windows file dialogs |
