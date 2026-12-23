@@ -32,13 +32,15 @@ impl Classic {
         gauge(cv, th, 88.0, 154.0, 66.0, 12.0, live.cpu.value, th.accent);
         centered_value(fonts, cv, th, 88.0, 168.0, &format!("{:.0}", live.cpu.target), 44, "%", 18, th.text);
         fonts.draw(cv, UI, 15, 88.0, 214.0, &ghz(snap.cpu_mhz), th.dim, Align::Center, true);
+        stat_row(fonts, cv, th, 170.0, 298.0, 84.0, "PEAK", &format!("{:.0}%", live.peak()));
         match snap.cpu_temp {
-            Some(c) => stat_row(fonts, cv, th, 170.0, 298.0, 84.0, "TEMP", &format!("{c:.0}\u{00B0}C")),
-            // No CPU temperature without a kernel driver: show the busiest thread instead.
-            None => stat_row(fonts, cv, th, 170.0, 298.0, 84.0, "PEAK", &format!("{:.0}%", live.peak())),
+            Some(c) => stat_row(fonts, cv, th, 170.0, 298.0, 108.0, "TEMP", &format!("{c:.0}\u{00B0}C")),
+            // The temperature needs the helper of `crate::cputemp`.
+            None => {
+                let busy = format!("{}/{}", live.busy(), live.threads.len());
+                stat_row(fonts, cv, th, 170.0, 298.0, 108.0, "BUSY", &busy);
+            }
         }
-        let busy = format!("{}/{}", live.busy(), live.threads.len());
-        stat_row(fonts, cv, th, 170.0, 298.0, 108.0, "BUSY", &busy);
         thread_bars(cv, th, 168, 122, 128, 92, &live.threads);
 
         gpu_panel(cv, fonts, th, live);

@@ -1,6 +1,7 @@
 //! High-level modes shared by the CLI and the windowless background binary.
 
 use crate::canvas::{Align, Canvas, Fonts, Rgb};
+use crate::cputemp;
 use crate::dashboard::{self, Dashboard, Design};
 use crate::device::Screen;
 use crate::diff::{self, DiffConfig};
@@ -30,6 +31,9 @@ pub const PAUSED_LOCK: &str = "turing-screen-paused";
 /// After the PC wakes up, the panel gets this long to come back on USB before the dashboard
 /// connects again.
 const AFTER_WAKE: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 2000 });
+
+/// How often the dashboard tries to start the CPU temperature helper while there is no reading.
+const TEMP_HELPER_RETRY: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug)]
 pub struct RunOptions {
@@ -159,6 +163,7 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
     let mut reported_replug: (u64, Option<String>) = (0, None);
     let mut reported_fps: Option<String> = None;
     let mut last_check = Instant::now();
+    let mut next_temp_helper = Instant::now();
 
     let deadline = (opts.seconds > 0).then(|| Instant::now() + Duration::from_secs(opts.seconds));
     while !quit.load(Ordering::Relaxed) && deadline.is_none_or(|d| Instant::now() < d) {
@@ -209,6 +214,12 @@ pub fn run_dashboard(opts: &RunOptions, quit: &AtomicBool, log: &mut dyn FnMut(&
             if now >= next_sample {
                 sensors.measure_fps(dash.design() == Design::Gaming);
                 snap = sensors.sample();
+                // The helper ends with the dashboard, so start it with it. Without the helper's
+                // task this does nothing.
+                if opts.pausable && snap.cpu_temp.is_none() && now >= next_temp_helper {
+                    next_temp_helper = now + TEMP_HELPER_RETRY;
+                    std::thread::spawn(cputemp::start);
+                }
                 report_fps(&snap.fps, &mut reported_fps, log);
                 dash.update(&snap);
                 next_sample = now + Duration::from_millis(cur.sample_ms.max(100));

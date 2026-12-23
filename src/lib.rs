@@ -5,6 +5,7 @@
 //! * [`diff`] - dirty-rectangle engine that keeps traffic within the panel's ~128 KB/s.
 //! * [`link`] - background sender that always transmits the newest frame.
 //! * [`replug`] - software replug (USB port power-cycle) for a locked-up panel.
+//! * [`cputemp`] - the CPU temperature, through a helper with administrator rights.
 //! * [`signalrgb`] - tells whether SignalRGB is running, because it freezes the screen.
 //! * [`canvas`], [`dashboard`], [`theme`], [`sensors`] - the system-monitor UI.
 //! * [`settings`] - the settings file shared with the settings window.
@@ -14,6 +15,7 @@
 pub mod app;
 pub mod canvas;
 pub mod cli;
+pub mod cputemp;
 pub mod dashboard;
 pub mod device;
 pub mod diff;

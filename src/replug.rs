@@ -397,7 +397,7 @@ fn system32(file: &str) -> PathBuf {
 }
 
 /// Runs `schtasks.exe` from System32 without a console window.
-fn schtasks(args: &[&str]) -> Result<Output> {
+pub(crate) fn schtasks(args: &[&str]) -> Result<Output> {
     Command::new(system32("schtasks.exe"))
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
@@ -405,7 +405,7 @@ fn schtasks(args: &[&str]) -> Result<Output> {
         .context("running schtasks.exe")
 }
 
-fn output_text(o: &Output) -> String {
+pub(crate) fn output_text(o: &Output) -> String {
     let text = if o.stderr.is_empty() { &o.stdout } else { &o.stderr };
     String::from_utf8_lossy(text).trim().to_string()
 }
@@ -462,7 +462,7 @@ pub fn request() -> Result<Method> {
 
 /// Runs this executable again with administrator rights (a UAC prompt) and `args`, without a
 /// window, and returns its exit code.
-fn run_elevated(args: &str) -> Result<u32> {
+pub(crate) fn run_elevated(args: &str) -> Result<u32> {
     let exe = std::env::current_exe().context("finding this executable")?;
     let (verb, file, params) = (win::wide("runas"), win::wide(&exe.to_string_lossy()), win::wide(args));
     let mut info = ShellExecuteInfoW {
@@ -504,14 +504,14 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// Task definition: on demand only (no triggers), as the installing user, with administrator
-/// rights, one instance, at most a minute.
-fn task_xml(user_sid: &str, exe: &Path, dir: &Path) -> String {
+/// rights, one instance, for at most `limit` (`PT0S`: no limit).
+fn task_xml(user_sid: &str, exe: &Path, dir: &Path, about: &str, limit: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Author>turing-screen</Author>
-    <Description>Power-cycles the USB port of the Turing Smart Screen when its USB locks up, as if it had been unplugged and plugged back in. Started on demand by turing-screen. Remove with: turing-screen replug --uninstall</Description>
+    <Description>{about}</Description>
   </RegistrationInfo>
   <Principals>
     <Principal id="Author">
@@ -536,7 +536,7 @@ fn task_xml(user_sid: &str, exe: &Path, dir: &Path) -> String {
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT1M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>{limit}</ExecutionTimeLimit>
     <Priority>4</Priority>
   </Settings>
   <Actions Context="Author">
@@ -547,6 +547,7 @@ fn task_xml(user_sid: &str, exe: &Path, dir: &Path) -> String {
   </Actions>
 </Task>
 "#,
+        about = xml_escape(about),
         sid = xml_escape(user_sid),
         exe = xml_escape(&exe.display().to_string()),
         dir = xml_escape(&dir.display().to_string()),
@@ -566,20 +567,32 @@ pub fn install() -> Result<PathBuf> {
         ensure!(task_installed(), "the install reported success, but the task is not there");
         return Ok(install_dir().join(HELPER_EXE));
     }
-    let source = std::env::current_exe()?.with_file_name(HELPER_EXE);
+    install_task(
+        TASK_NAME,
+        HELPER_EXE,
+        "Power-cycles the USB port of the Turing Smart Screen when its USB locks up, as if it had been unplugged and \
+         plugged back in. Started on demand by turing-screen. Remove with: turing-screen replug --uninstall",
+        "PT1M",
+    )
+}
+
+/// Copies the helper `exe` from next to this executable to [`install_dir`] and sets up the task
+/// that runs it. Needs administrator rights.
+pub(crate) fn install_task(task: &str, exe: &str, about: &str, limit: &str) -> Result<PathBuf> {
+    let source = std::env::current_exe()?.with_file_name(exe);
     ensure!(source.is_file(), "{} is missing; build it with `cargo build --release`", source.display());
     let dir = install_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let helper = dir.join(HELPER_EXE);
+    let helper = dir.join(exe);
     std::fs::copy(&source, &helper).with_context(|| format!("copying the helper to {}", helper.display()))?;
 
     // schtasks reads task XML as UTF-16. The file goes in the install folder, which only
     // administrators can write.
-    let xml_path = dir.join("replug-task.xml");
+    let xml_path = dir.join("task.xml");
     let mut bytes = vec![0xFF, 0xFE];
-    bytes.extend(task_xml(&user_sid()?, &helper, &dir).encode_utf16().flat_map(u16::to_le_bytes));
+    bytes.extend(task_xml(&user_sid()?, &helper, &dir, about, limit).encode_utf16().flat_map(u16::to_le_bytes));
     std::fs::write(&xml_path, bytes).with_context(|| format!("writing {}", xml_path.display()))?;
-    let out = schtasks(&["/create", "/tn", TASK_NAME, "/xml", &xml_path.to_string_lossy(), "/f"]);
+    let out = schtasks(&["/create", "/tn", task, "/xml", &xml_path.to_string_lossy(), "/f"]);
     let _ = std::fs::remove_file(&xml_path);
     let out = out?;
     ensure!(out.status.success(), "creating the scheduled task failed: {}", output_text(&out));
@@ -595,12 +608,17 @@ pub fn uninstall() -> Result<()> {
         ensure!(!task_installed(), "the removal reported success, but the task is still there");
         return Ok(());
     }
-    if task_installed() {
-        let out = schtasks(&["/delete", "/tn", TASK_NAME, "/f"])?;
+    uninstall_task(TASK_NAME, HELPER_EXE)
+}
+
+/// Removes a task and its helper. Needs administrator rights.
+pub(crate) fn uninstall_task(task: &str, exe: &str) -> Result<()> {
+    if schtasks(&["/query", "/tn", task])?.status.success() {
+        let out = schtasks(&["/delete", "/tn", task, "/f"])?;
         ensure!(out.status.success(), "deleting the scheduled task failed: {}", output_text(&out));
     }
     let dir = install_dir();
-    let helper = dir.join(HELPER_EXE);
+    let helper = dir.join(exe);
     if helper.exists() {
         std::fs::remove_file(&helper).with_context(|| format!("deleting {}", helper.display()))?;
     }
@@ -621,9 +639,10 @@ mod tests {
 
     #[test]
     fn task_xml_escapes_and_runs_on_demand_only() {
-        let xml = task_xml("S-1-5-21-1", Path::new(r"C:\Program Files\a&b\x.exe"), Path::new(r"C:\Program Files\a&b"));
+        let xml = task_xml("S-1-5-21-1", Path::new(r"C:\Program Files\a&b\x.exe"), Path::new(r"C:\Program Files\a&b"), "x < y", "PT1M");
         assert!(xml.contains(r#"<Command>"C:\Program Files\a&amp;b\x.exe"</Command>"#));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<Description>x &lt; y</Description>"));
         assert!(!xml.contains("<Triggers>"));
     }
 

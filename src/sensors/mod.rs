@@ -239,6 +239,7 @@ impl Sensors {
                 s.cpu_temp = log.get(adl::TEMP_CPU).filter(|&v| (1..=150).contains(&v)).map(|v| v as f32);
             }
         }
+        s.cpu_temp = s.cpu_temp.or_else(crate::cputemp::read);
         s
     }
 }

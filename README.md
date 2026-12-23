@@ -66,6 +66,7 @@ dashboard if it starts at sign-in (see [Start at sign-in](#start-at-sign-in)).
 | `turing-screen brightness 50`, `off`, `on` | Set the brightness, or turn the screen off and on. |
 | `turing-screen reset` | Reboot the panel, which also unsticks it. |
 | `turing-screen replug` | Power-cycle the screen's USB port, like unplugging and replugging it. `--install`, `--status`, `--uninstall`: see below. |
+| `turing-screen cpu-temp [--install\|--uninstall]` | Show the CPU temperature, or set up the helper that reads it: see [Sensors](#sensors). |
 | `turing-screen sensors [--watch] [--adl-dump]` | Show the sensor readings. |
 | `turing-screen fps [--events]` | Show the frame rate the Gaming design shows, what is in front on the main screen and whether it counts as a game, and every program presenting frames; see [Gaming](#gaming-the-frame-rate). |
 | `turing-screen preview out.png [--design history] [--theme neon] [--simulate 30]` | Render the dashboard to a PNG and estimate the link load, no screen needed. |
@@ -227,9 +228,13 @@ reboots, and the dashboard repaints it, which takes another 2.5 seconds. Add `--
 
 No administrator rights are needed. CPU and GPU load, clocks, VRAM, network and disk come from
 Windows performance counters. GPU temperature, clock, fan and board power come from AMD's
-display library (`atiadlxx.dll`). Windows does not expose CPU temperature without a kernel
-driver, so the CPU panel shows the busiest thread's load instead. The Gaming design's frame
-rate needs one permission; see below.
+display library (`atiadlxx.dll`). The Gaming design's frame rate needs one permission; see below.
+
+**CPU temperature** is the exception: Windows gives it to administrators only, and only through a
+driver. On AMD Zen CPUs, install [PawnIO](https://pawnio.eu) (FanControl brings it along) and run
+`turing-screen cpu-temp --install` once. That sets up a small helper with administrator rights,
+which reads that one value once a second while the dashboard runs. Without it, the designs show
+the thread loads instead.
 
 ## Gaming: the frame rate
 
@@ -307,6 +312,7 @@ run.
 | `src/device.rs` | Serial port, commands, session marker and recovery |
 | `src/diff.rs` | Changed-rectangle detection with a byte cost model |
 | `src/link.rs` | Background sender: newest frame wins, reconnects, replugs after lock-ups |
+| `src/cputemp.rs` | The CPU temperature: the PawnIO helper, its scheduled task and the reading |
 | `src/replug.rs` | USB port power-cycle and the scheduled task that allows it without a UAC prompt |
 | `src/signalrgb.rs` | Tells whether SignalRGB, which freezes the screen, is running |
 | `src/canvas.rs` | Anti-aliased drawing and cached glyphs |
@@ -318,6 +324,7 @@ run.
 | `src/sensors/` | PDH, Win32 and AMD ADL bindings, and the frame-rate trace (`fps.rs`, ETW) |
 | `src/shutdown.rs` | Clean exit on Ctrl+C, console close, logoff and shutdown; sleep, wake-up and whether somebody is there |
 | `src/bin/turing-screen-bg.rs` | The dashboard without a console window |
+| `src/bin/turing-screen-cputemp.rs` | The helper that reads the CPU temperature |
 | `src/bin/turing-screen-replug.rs` | The helper the replug task runs |
 | `src/bin/turing-screen-settings/` | The settings window (egui): `main.rs` the Design and Screen tabs with the live preview, `advanced.rs` the Advanced tab, `dialog.rs` the Windows file dialogs |
 | `assets/`, `build.rs` | The icon, embedded in the executables when the Windows SDK is installed |

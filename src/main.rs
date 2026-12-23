@@ -12,7 +12,7 @@ use turing_screen::diff::DiffConfig;
 use turing_screen::protocol::Orientation;
 use turing_screen::sensors::Sensors;
 use turing_screen::settings::{self, Settings};
-use turing_screen::{app, dashboard, replug, shutdown, theme, tools};
+use turing_screen::{app, cputemp, dashboard, replug, shutdown, theme, tools};
 
 #[derive(Parser)]
 #[command(name = "turing-screen", version, about)]
@@ -87,6 +87,17 @@ enum Cmd {
         /// Only report the screen's USB port and whether replug is set up.
         #[arg(long)]
         status: bool,
+    },
+    /// Show the CPU temperature. It needs the PawnIO driver, an AMD Zen CPU, and a helper that
+    /// `--install` sets up once.
+    CpuTemp {
+        /// Set up the helper and the scheduled task that runs it with administrator rights
+        /// while the dashboard runs. Asks for administrator rights once.
+        #[arg(long, conflicts_with = "uninstall")]
+        install: bool,
+        /// Remove both.
+        #[arg(long)]
+        uninstall: bool,
     },
     /// Print the sensor readings the dashboard uses.
     Sensors {
@@ -194,6 +205,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Cmd::Black => tools::to_black(port, None),
         Cmd::Reset => tools::reset(port, &mut out),
         Cmd::Replug { install, uninstall, status } => replug_cmd(install, uninstall, status, &mut out),
+        Cmd::CpuTemp { install, uninstall } => cpu_temp(install, uninstall, &mut out),
         Cmd::Sensors { adl_dump, watch } => sensors(adl_dump, watch, &mut out),
         Cmd::Fps { events, seconds } => fps(events, seconds, &mut out),
         Cmd::Stress { size, seconds, gap_ms, pause_ms } => {
@@ -242,6 +254,30 @@ fn replug_cmd(install: bool, uninstall: bool, status: bool, out: tools::Out) -> 
         return tools::replug_status(out);
     }
     tools::replug_now(out)
+}
+
+fn cpu_temp(install: bool, uninstall: bool, out: tools::Out) -> Result<()> {
+    if uninstall {
+        cputemp::uninstall()?;
+        out(&format!("Removed the scheduled task \"{}\" and its helper.", cputemp::TASK_NAME));
+        return Ok(());
+    }
+    if install {
+        let helper = cputemp::install()?;
+        out(&format!("Installed {} and the scheduled task \"{}\".", helper.display(), cputemp::TASK_NAME));
+        out("Remove both with `turing-screen cpu-temp --uninstall`.");
+        if !replug::is_elevated() {
+            cputemp::start()?;
+            thread::sleep(Duration::from_millis(2500));
+        }
+    }
+    match cputemp::read() {
+        Some(t) => out(&format!("CPU temperature: {t:.1} °C")),
+        None if !cputemp::driver_installed() => out("No reading: the PawnIO driver is not installed (https://pawnio.eu)."),
+        None if !cputemp::task_installed() => out("No reading: run `turing-screen cpu-temp --install` once."),
+        None => out("No reading right now. The helper runs only while the dashboard does."),
+    }
+    Ok(())
 }
 
 fn sensors(adl_dump: bool, watch: bool, out: tools::Out) -> Result<()> {
